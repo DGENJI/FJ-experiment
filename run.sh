@@ -6,7 +6,8 @@
 # Steps: build -> fetch + verify vectors -> ground truth, HNSW + phi-MST, NSG,
 # phi-AMST -> the 7 methods over filters x k x ef. Re-running resumes.
 # Output: results/<dataset>/ (CSV + logs). Intermediate data: work/<dataset>/.
-# Env: JOBS (4 concurrent search processes), THREADS (nproc, for preparation),
+# Env: JOBS (4 concurrent search processes; e.g. JOBS=16 ./run.sh 2),
+#      THREADS (nproc, for preparation),
 #      DATA_SRC (dir or user@host:/dir that already holds the vectors).
 set -euo pipefail
 cd "$(dirname "$0")"

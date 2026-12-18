@@ -111,7 +111,7 @@ filter and d(x, y) ≤ the exact k-th distance. `recall_id` is the plain id over
 ```
 results/<dataset>/
   selfjoin_<dataset>.csv     all rows (merged when the run finishes)
-  raw/<filter>_k<k>_<method>.csv   one file per unit, written as rows finish
+  raw/<filter>_k<k>_<method>_ef<ef>.csv   one file per unit
   logs/run.log               overall progress
   logs/prep_*.log            ground truth (VERIFY), HNSW, NSG, trees (prep_trees.log)
   logs/run_<unit>.log        per-unit search log
@@ -133,15 +133,31 @@ CSV columns:
 
 ## Running
 
-The 28 (filter, k, method) units are independent. They run as separate single-threaded
-processes, at most `JOBS` (default 4) at a time, longest first.
+Each dataset runs as many search processes in parallel as `JOBS` allows (default 4):
 
-QPS is measured with `JOBS` processes running at once. Use the same `JOBS` on every server if
-you want QPS numbers that compare across datasets. The SIFT uniform study used 4.
+```bash
+JOBS=16 ./run.sh 2      # GIST with 16 concurrent search processes
+```
+
+The grid is 2 filters × 2 k × 7 methods × 5 ef = 140 units. Each unit is independent, the
+reuse methods included, because every (method, ef) run starts from empty results. Each unit
+runs as its own single-threaded process, most expensive first. Wall time therefore keeps
+dropping as `JOBS` grows, up to about 140. `JOBS` is capped automatically at the number of
+cores, and so that the processes fit in 90% of RAM; the effective value is printed and
+written to `env.txt`.
+
+Preparation also uses the machine: the ground truth and the NSG build use all cores
+(`THREADS`). The HNSW + φ-MST build is single-threaded by design, because insertion order
+defines the tree. It runs at the same time as the ground truth.
+
+Each process measures its own single-thread QPS, but the measurement is taken while `JOBS`
+processes share the machine. For QPS that compares across datasets, use the same `JOBS` on
+every server; the SIFT uniform study used 4. Recall and distance computations do not depend
+on `JOBS`.
 
 | env | default | meaning |
 |---|---|---|
-| `JOBS` | 4 | concurrent search processes |
+| `JOBS` | 4 | concurrent search processes (capped by cores and RAM) |
 | `THREADS` | `nproc` | threads for ground truth and the NSG build |
 | `DATA_SRC` | – | directory (or `user@host:/dir`) that already holds the vectors |
 | `PHI` | number of labels | φ override |
@@ -156,9 +172,10 @@ Rough resources per dataset, scaled from the SIFT1M uniform runs on an i9-13900K
 | GIST | ~14 GB | ~16 GB | ~10 GB | ~300 h | ~4 days |
 | GloVe | ~6 GB | ~8 GB | ~4 GB | ~100 h | ~1.5 days |
 
-Preparation adds about 0.5 h (SIFT), 3 h (GIST) and 1 h (GloVe), most of it the
-single-threaded HNSW build. With `JOBS = 4`, GIST needs about 40 GB of RAM; lower `JOBS` on
-smaller machines.
+Wall time with more processes is roughly the CPU time divided by `JOBS`, until the most
+expensive single unit dominates. Preparation adds about 0.5 h (SIFT), 3 h (GIST) and 1 h
+(GloVe), most of it the single-threaded HNSW build. RAM scales with `JOBS`; at 4 processes
+GIST needs about 40 GB.
 
 To restart a dataset from scratch, delete `work/<dataset>` and `results/<dataset>`.
 
@@ -170,7 +187,7 @@ scripts/datasets.sh     dataset table (files, sizes, md5)
 scripts/get_data.sh     download + md5 check
 scripts/glove_to_fvecs.py
 scripts/prepare.sh      ground truth, HNSW + φ-MST, NSG, φ-AMST (+ y0)
-scripts/experiments.sh  the search grid, JOBS at a time
+scripts/experiments.sh  the search grid: 140 independent units, JOBS processes at a time
 src/sj_common.h         tree format, Kruskal (with forced y0 children), NSG loader + search port, NSG two-hop
 src/sj_gt.cpp           exact ground truth (knn100, eq, neq) + NSG input graph
 src/sj_build.cpp        stage hnsw: HNSW + φ-MST + y0; stage nsg: φ-AMST + y0
