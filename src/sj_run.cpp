@@ -1,0 +1,256 @@
+/*
+ * sj_run.cpp -- the filtered self-join on one dataset.
+ *
+ * X = Y = BASE. For every x: the k nearest y != x that pass the filter
+ *   eq   label[y] == label[x]          neq  label[y] != label[x]
+ * (self-pairs are excluded by the predicate itself, for every method).
+ *
+ * Methods (all single-threaded, one probe at a time, every distance counted):
+ *   hnsw_post    HNSW descent + beam(ef), keep the first k passers
+ *   nsg_post     GitHub NSG search (pool L=ef), keep the first k passers
+ *   hnsw_acorn   ACORN-1: HNSW descent + two-hop filtered search (ef)
+ *   nsg_acorn    ACORN-1 two-hop over NSG lists, seeded with NSG's own init
+ *   hnsw_reuse   phi-MST order (tree of that filter); seeds = combo; two-hop on HNSW level 0
+ *   nsg_reuse    phi-AMST order (tree of that filter); seeds = combo; two-hop on NSG
+ *   vbase        VBASE (relaxed monotonicity) on HNSW, term_cond = 50
+ *
+ * Reuse ("my version"): no descent and no fresh init -- the search starts on the
+ * bottom layer directly from the ancestors' results. Combo (2-step) seeds are
+ * the results of
+ *     the parent              (y0 as parent: y0's ANNS results, first k)
+ *     the grandparent         (skipped when it is y0)
+ *     the parent's children that have already run (earlier BFS siblings)
+ * A node with none of these (root of a component y0 does not reach) runs the
+ * fresh ACORN-1 query of the same graph.
+ *
+ * Recall is tie-aware: a returned y counts if it passes the filter, y != x and
+ * d(x,y) <= the k-th exact distance (ground truth and evaluation use the same
+ * L2Sqr kernel, so ties are compared exactly); at most k per probe. recall_id
+ * (plain id overlap) is also given.
+ *
+ * Any subset of the grid can run in one process (FILTERS, KS, METHODS); each
+ * method is independent of the others, so the grid can be split across
+ * processes. Rows already in OUT.csv are skipped (resume).
+ *
+ *   sj_run WORK BASE ATTR.ivecs NAME OUT.csv
+ *   env: FILTERS (eq,neq) KS (10,100) EFS_K10 EFS_K100 METHODS (all)
+ *        NPROBE (all; pilot: first n probes of each order) VBASE_TC (50)
+ *        M (32) EFC (200) EVAL_THREADS (2)
+ */
+#include <omp.h>
+
+#include <fstream>
+#include <set>
+#include <sstream>
+
+#include "demos/simjoin_core.h"
+#include "demos/vbase_search.h"
+#include "sj_common.h"
+
+namespace {
+
+struct Keep {
+    const int* lab; int xl; uint32_t x; bool eq;
+    inline bool operator()(unsigned int y) const { return ((lab[y] == xl) == eq) && y != x; }
+};
+
+std::vector<std::string> split(const std::string& s) {
+    std::vector<std::string> v; std::stringstream ss(s); std::string t;
+    while (std::getline(ss, t, ',')) if (!t.empty()) v.push_back(t);
+    return v;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    if (argc < 6) { fprintf(stderr, "usage: %s WORK BASE ATTR.ivecs NAME OUT.csv\n", argv[0]); return 2; }
+    const std::string data = argv[1], name = argv[4], outcsv = argv[5];
+    const size_t M = (size_t)sj::envlist("M", {32})[0], EFC = (size_t)sj::envlist("EFC", {200})[0];
+    const auto filters = split(sj::envstr("FILTERS", "eq,neq"));
+    const auto ks = sj::envlist("KS", {10, 100});
+    const auto efs10 = sj::envlist("EFS_K10", {10, 20, 40, 80, 160});
+    const auto efs100 = sj::envlist("EFS_K100", {100, 150, 200, 300, 500});
+    const auto methods = split(sj::envstr("METHODS", "hnsw_post,nsg_post,hnsw_acorn,nsg_acorn,hnsw_reuse,nsg_reuse,vbase"));
+    const size_t TC = (size_t)sj::envlist("VBASE_TC", {50})[0];
+    const int EVT = (int)sj::envlist("EVAL_THREADS", {2})[0];
+    double t0 = bench::elapsed();
+
+    size_t d, n;
+    float* X = bench::fvecs_read(argv[2], &d, &n);
+    const size_t NP = std::min(n, (size_t)sj::envlist("NPROBE", {(double)n})[0]);
+    std::vector<int> lab = bench::read_attributes(argv[3]);
+    if (lab.size() != n) { fprintf(stderr, "attribute count mismatch\n"); return 1; }
+    char hpath[512]; snprintf(hpath, sizeof(hpath), "%s/index/hnsw_M%zu_efc%zu.bin", data.c_str(), M, EFC);
+    bench::HnswIndex hy(d, n, M, EFC);
+    hy.index.loadIndex(hpath, &hy.space, n);
+    for (size_t i = 0; i < n; i += 9973)
+        if (hy.index.getExternalLabel((tableint)i) != i) { fprintf(stderr, "internal id != row\n"); return 1; }
+    sj::NSG g = sj::load_nsg(data + "/index/nsg.nsg", n);
+    sj::Tree th, tn;                    // the trees of the current filter
+    auto fn = hy.space.get_dist_func(); void* prm = hy.space.get_dist_func_param();
+    sj::Visited vis(n), dd(n);
+    std::mt19937 rng(20261217);
+    sj::NsgCtx c{X, d, fn, prm, &g, &vis, &rng};
+    vbase::Workspace vws;
+    std::vector<int> nat(n); std::iota(nat.begin(), nat.end(), 0);
+    printf("[%.1f s] %s  n=%zu d=%zu probes=%zu  HNSW ep=%u maxlevel=%d  NSG ep=%u width=%u\n",
+           bench::elapsed() - t0, name.c_str(), n, d, NP, hy.index.enterpoint_node_, hy.index.maxlevel_, g.ep, g.width);
+
+    // resume: rows already in the CSV are skipped
+    std::set<std::string> done;
+    {
+        std::ifstream in(outcsv); std::string line;
+        while (std::getline(in, line)) {
+            auto f = split(line);
+            if (f.size() > 5 && f[0] != "dataset") done.insert(f[1] + "," + f[2] + "," + f[3] + "," + f[4]);
+        }
+    }
+    FILE* fo = fopen(outcsv.c_str(), "a");
+    if (ftell(fo) == 0)
+        fprintf(fo, "dataset,filter,k,method,ef,recall,recall_id,dist_per_query,qps,ms_per_query,seconds,"
+                    "seed_nodes,seeds,fresh_fallback,violations,probes\n");
+    fflush(fo);
+
+    for (double kd : ks) {                       // k outer: all k=10 panels finish first
+        const size_t k = (size_t)kd;
+        std::vector<uint32_t> W(n * k); std::vector<uint32_t> WN(n, 0);
+        for (const std::string& filt : filters) {
+        const bool eq = filt == "eq";
+        size_t gn, gk, gn2, gk2;
+        std::vector<int> GI = sj::read_vecs<int>(data + "/gt/" + filt + ".ivecs", &gn, &gk);
+        std::vector<float> GD = sj::read_vecs<float>(data + "/gt/" + filt + ".fvecs", &gn2, &gk2);
+        if (gn != n || gn2 != n || gk < k) { fprintf(stderr, "GT shape mismatch\n"); return 1; }
+        bool need_h = false, need_n = false;
+        for (const std::string& m : methods) { need_h |= m == "hnsw_reuse"; need_n |= m == "nsg_reuse"; }
+        if ((need_h && !th.load(data + "/trees/phimst_hnsw_" + filt + ".tree")) ||
+            (need_n && !tn.load(data + "/trees/phiamst_nsg_" + filt + ".tree"))) { fprintf(stderr, "missing tree\n"); return 1; }
+        printf("[%.1f s] k=%zu filter %s: GT %zu x %zu loaded; trees: hnsw y0=%d kids=%zu, nsg y0=%d kids=%zu\n",
+               bench::elapsed() - t0, k, filt.c_str(), gn, gk, th.y0, th.y0kids.size(), tn.y0, tn.y0kids.size());
+            const auto& efs = k <= 10 ? efs10 : efs100;
+            for (double efd : efs) {
+                const size_t ef = std::max((size_t)efd, k);
+                for (const std::string& meth : methods) {
+                    std::string key = filt + "," + std::to_string(k) + "," + meth + "," + std::to_string(ef);
+                    if (done.count(key)) { printf("  [skip] %s\n", key.c_str()); continue; }
+                    const bool reuse = meth == "hnsw_reuse" || meth == "nsg_reuse";
+                    const sj::Tree* T = meth == "hnsw_reuse" ? &th : meth == "nsg_reuse" ? &tn : nullptr;
+                    const std::vector<int>& order = T ? T->order : nat;
+                    std::fill(WN.begin(), WN.end(), 0);
+                    double seed_nodes = 0, seeds_tot = 0; size_t fresh = 0;
+                    std::vector<uint32_t> raw; std::vector<tableint> sh;
+                    auto store = [&](uint32_t x, const auto& ids) {
+                        size_t m = std::min(k, ids.size());
+                        for (size_t i = 0; i < m; i++) W[(size_t)x * k + i] = (uint32_t)ids[i];
+                        WN[x] = (uint32_t)m;
+                    };
+                    // combo seeds for x into `raw` (deduplicated); returns #source nodes
+                    auto combo = [&](const sj::Tree& t, uint32_t x) -> size_t {
+                        raw.clear(); dd.next(); size_t nodes = 0;
+                        auto add_win = [&](int u) {
+                            nodes++;
+                            const uint32_t* w = W.data() + (size_t)u * k;
+                            for (uint32_t i = 0; i < WN[u]; i++) if (!dd.test_set(w[i])) raw.push_back(w[i]);
+                        };
+                        const int p = t.parent[x];
+                        if (p == sj::PAR_NONE) return 0;
+                        if (p == sj::PAR_Y0) {
+                            nodes++;
+                            for (size_t i = 0; i < t.y0win.size() && i < k; i++)
+                                if (!dd.test_set(t.y0win[i])) raw.push_back(t.y0win[i]);
+                            for (int s = 0; s < t.sibpos[x]; s++) add_win(t.y0kids[s]);
+                        } else {
+                            add_win(p);
+                            const int gp = t.parent[p];
+                            if (gp >= 0) add_win(gp);
+                            for (int s = 0; s < t.sibpos[x]; s++) add_win(t.cidx[t.coff[p] + s]);
+                        }
+                        return nodes;
+                    };
+
+                    distc::reset();
+                    double ts = bench::elapsed();
+                    for (size_t oi = 0; oi < NP; oi++) {
+                        const uint32_t x = (uint32_t)order[oi];
+                        const float* q = X + (size_t)x * d;
+                        Keep keep{lab.data(), lab[x], x, eq};
+                        if (meth == "hnsw_post") {
+                            store(x, filtered_slide_if(hy.index, q, k, ef, {}, keep, FilterMode::POST));
+                        } else if (meth == "hnsw_acorn") {
+                            store(x, filtered_slide_if(hy.index, q, k, ef, {}, keep, FilterMode::ACORN));
+                        } else if (meth == "nsg_post") {
+                            vis.next(); std::vector<uint32_t> init; sj::nsg_fresh_init(c, ef, init);
+                            auto pool = sj::nsg_pool(c, q, ef, init);
+                            std::vector<uint32_t> out;
+                            for (const sj::Nb& b : pool) if (keep(b.id)) { out.push_back(b.id); if (out.size() == k) break; }
+                            store(x, out);
+                        } else if (meth == "nsg_acorn") {
+                            vis.next(); std::vector<uint32_t> init; sj::nsg_fresh_init(c, ef, init);
+                            store(x, sj::nsg_twohop(c, q, k, ef, keep, init));
+                        } else if (meth == "vbase") {
+                            store(x, vbase::search(hy.index, q, k, ef, TC, keep, vws));
+                        } else if (meth == "hnsw_reuse") {
+                            size_t nodes = combo(*T, x);
+                            if (raw.empty()) {
+                                fresh++;
+                                store(x, filtered_slide_if(hy.index, q, k, ef, {}, keep, FilterMode::ACORN));
+                            } else {
+                                seed_nodes += nodes; seeds_tot += raw.size();
+                                sh.assign(raw.begin(), raw.end());
+                                auto top = hybrid::searchBaseLayer(hy.index, q, ef, keep, sh, hybrid::SearchMode::TWO_HOP);
+                                store(x, hybrid::heapInternalIds(std::move(top), k));
+                            }
+                        } else if (meth == "nsg_reuse") {
+                            size_t nodes = combo(*T, x);
+                            vis.next();
+                            if (raw.empty()) {
+                                fresh++;
+                                std::vector<uint32_t> init; sj::nsg_fresh_init(c, ef, init);
+                                store(x, sj::nsg_twohop(c, q, k, ef, keep, init));
+                            } else {
+                                seed_nodes += nodes; seeds_tot += raw.size();
+                                for (uint32_t s : raw) vis.test_set(s);     // raw is already unique
+                                store(x, sj::nsg_twohop(c, q, k, ef, keep, raw));
+                            }
+                        } else { fprintf(stderr, "unknown method %s\n", meth.c_str()); return 2; }
+                    }
+                    const double secs = bench::elapsed() - ts;
+                    const double dpq = (double)distc::count() / NP;
+
+                    // ---- evaluation (outside the timed loop and the counter) ----
+                    size_t hits = 0, hits_id = 0, viol = 0, denom = 0;
+#pragma omp parallel for num_threads(EVT) reduction(+ : hits, hits_id, viol, denom) schedule(static)
+                    for (size_t oi = 0; oi < NP; oi++) {
+                        const uint32_t x = (uint32_t)order[oi];
+                        const int* gi = GI.data() + (size_t)x * gk;
+                        size_t kx = k; while (kx > 0 && gi[kx - 1] < 0) kx--;   // < k passers exist
+                        const float thr = kx ? GD[(size_t)x * gk + (kx - 1)] : -1.0f;
+                        size_t h = 0, hid = 0;
+                        for (uint32_t i = 0; i < WN[x]; i++) {
+                            const uint32_t y = W[(size_t)x * k + i];
+                            const bool pass = ((lab[y] == lab[x]) == eq) && y != x;
+                            if (!pass) { viol++; continue; }
+                            if (fn(X + (size_t)x * d, X + (size_t)y * d, prm) <= thr) h++;
+                            for (size_t j = 0; j < k; j++) if ((uint32_t)gi[j] == y) { hid++; break; }
+                        }
+                        hits += std::min(h, kx); hits_id += hid; denom += kx;
+                    }
+                    const double rec = denom ? (double)hits / denom : 1.0, rid = denom ? (double)hits_id / denom : 1.0;
+                    const double sn = reuse && NP > fresh ? seed_nodes / (NP - fresh) : 0;
+                    const double sd = reuse && NP > fresh ? seeds_tot / (NP - fresh) : 0;
+                    fprintf(fo, "%s,%s,%zu,%s,%zu,%.5f,%.5f,%.1f,%.1f,%.5f,%.1f,%.2f,%.1f,%zu,%zu,%zu\n",
+                            name.c_str(), filt.c_str(), k, meth.c_str(), ef, rec, rid, dpq, NP / secs, secs / NP * 1e3, secs,
+                            sn, sd, fresh, viol, NP);
+                    fflush(fo);
+                    printf("[%.0f s] %s %-3s k=%-3zu %-10s ef=%-4zu recall %.4f (id %.4f)  %8.1f dist  %8.0f QPS  "
+                           "seeds %.1f/%.0f fresh %zu viol %zu\n",
+                           bench::elapsed() - t0, name.c_str(), filt.c_str(), k, meth.c_str(), ef, rec, rid, dpq, NP / secs,
+                           sn, sd, fresh, viol);
+                }
+            }
+        }
+    }
+    fclose(fo);
+    printf("[%.1f s] done\n", bench::elapsed() - t0);
+    return 0;
+}
