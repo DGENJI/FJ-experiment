@@ -23,7 +23,7 @@ ts() { date '+%F %T'; }
 fsz() { stat -c %s "$1" 2>/dev/null || echo 0; }
 per=$(( $(fsz "$BASE") + $(fsz "$W"/index/hnsw_M32_efc200.bin) + $(fsz "$W"/index/nsg.nsg) \
         + 2 * $(fsz "$W"/gt/eq.ivecs) + $(fsz "$W"/gt/eq.ivecs) / 2 ))
-mem=$(awk '/MemTotal/ {print $2 * 1024}' /proc/meminfo)
+mem=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) * 1024 ))   # kB -> bytes in bash (awk prints big numbers as 2.7e+11)
 fit=$(( mem * 9 / 10 / (per > 0 ? per : 1) )); [ $fit -lt 1 ] && fit=1
 if [ "$JOBS" -gt "$fit" ]; then
   echo "$(ts) [$NAME] JOBS=$JOBS would need ~$(( JOBS * per / 1073741824 )) GB; RAM $(( mem / 1073741824 )) GB -> JOBS=$fit"
