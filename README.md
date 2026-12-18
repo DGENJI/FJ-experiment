@@ -33,7 +33,7 @@ checks their md5 against the exact files these experiments were designed on:
 |---|---|---|---|
 | 1 | SIFT | `ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz` | `469e2c5345fa5c655db16305970e0b42` |
 | 2 | GIST | `ftp://ftp.irisa.fr/local/texmex/corpus/gist.tar.gz` | `b77185fcf47fde607da6343d435165d8` |
-| 3 | GloVe | `glove.twitter.27B.zip` (Stanford), 200-d file → fvecs | `7cca61133aad78c43aa92d9990c16c72` |
+| 3 | GloVe | `http://downloads.cs.stanford.edu/nlp/data/glove.twitter.27B.zip`, 200-d file → fvecs (zip md5 `2d4ef08e896a46cd1bacedd0be5d0e75`) | `7cca61133aad78c43aa92d9990c16c72` |
 
 If a server already has the file, set `DATA_SRC=/dir` (or `user@host:/dir`) and it is copied
 instead of downloaded. The attributes are in the repository, in `data/attr/<dataset>.ivecs`
