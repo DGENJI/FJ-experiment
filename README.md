@@ -11,7 +11,8 @@ drawn from Zipf(s = 1.2), so the selectivity varies from probe to probe.
 ```
 
 One command per dataset does everything: build, fetch and verify the vectors, prepare,
-run all searches. Re-running the same command resumes where it stopped. Results go to
+run all searches. Re-running the same command resumes where it stopped: vectors, prepared data
+and result rows that already exist are kept (see *Updating*). Results go to
 `results/<dataset>/`; intermediate data goes to `work/<dataset>/`.
 
 ## Requirements
@@ -42,28 +43,31 @@ SIFT and GIST share the same column, and all 500 labels occur in each dataset.
 
 ## Experiment setting
 
-The setting is the same as in the SIFT1M uniform-label study, except for the labels and the
-y0 rule described below.
+The methods are the ones of the SIFT1M / GloVe1.2M uniform-label study; the labels and the
+y0 rule described below differ.
 
 | setting | value |
 |---|---|
-| filters | `eq`: label(y) = label(x); `neq`: label(y) ≠ label(x). Self-pairs are excluded everywhere. |
+| filter | `eq`: label(y) = label(x). Self-pairs are excluded everywhere. (`neq` is no longer run; `FILTERS=eq,neq` turns it back on.) |
 | k | 10, 100 |
 | ef / L | k = 10: 10, 20, 40, 80, 160; k = 100: 100, 150, 200, 300, 500 |
+| post-filtering (1, 2, 3) | also ef = 320, 640 (k = 10) and 1000, 2000 (k = 100): its recall is about ef × selectivity / k |
+| VBASE | k = 100: only ef = 100 and 150 (the larger ones take most of the run); plus term_cond = 1, 5, 20 at ef = k |
 | φ | the number of labels: 500 |
 | HNSW | M = 32, efC = 200, built single-threaded in row order |
 | NSG | GitHub ZJULearning/nsg, unmodified, L = 40, R = 50, C = 500, built from the exact 100-NN graph |
+| ACORN-1 | faiss `IndexACORNFlat` from github.com/guestrin-lab/ACORN, unmodified, M = 32, γ = 1, M_β = 64 |
 | search | single-threaded, one probe at a time, every distance counted |
 
 | # | method (CSV name) | what it does |
 |---|---|---|
 | 1 | `hnsw_post` | HNSW descent + beam(ef), unfiltered; keep the first k passers |
 | 2 | `nsg_post` | GitHub NSG search (L = ef, its own init); keep the first k passers |
-| 3 | `hnsw_acorn` | ACORN-1 on HNSW: descent + two-hop filtered search (cap 2M) |
-| 4 | `nsg_acorn` | ACORN-1 two-hop on NSG's lists (cap = NSG max degree), NSG's own init |
+| 3 | `nsg_simjoin_post` | SimJoin on NSG: start from the parent's results only, unfiltered; keep the first k passers |
+| 4 | `faiss_acorn1` | the original ACORN-1: its own graph and its own search |
 | 5 | `hnsw_reuse` | reuse + combo + two-hop on HNSW level 0, φ-MST order |
 | 6 | `nsg_reuse` | reuse + combo + two-hop on NSG, φ-AMST order |
-| 7 | `vbase` | VBASE (relaxed monotonicity, term_cond 50) on HNSW |
+| 7 | `vbase`, `vbase_tc<N>` | VBASE (relaxed monotonicity) on HNSW, term_cond = 50; `_tc<N>`: term_cond = N |
 
 **Reuse + combo (5, 6).** Probes run in BFS order of the tree. There is no descent and no fresh
 init: the two-hop search starts on the bottom layer from the union of three result sets:
@@ -73,6 +77,10 @@ init: the two-hop search starts on the bottom layer from the union of three resu
 - the results of the parent's children that have already run.
 
 A probe with none of these falls back to the fresh ACORN-1 query (counted in `fresh_fallback`).
+
+**SimJoin (3).** The tree is a plain Kruskal MST over the exact 100-NN graph plus an edge from every
+point to y0 (the NSG navigating node); labels are not used, and the y0 rule below does not apply.
+Children of y0, and of parents without results, run `nsg_post` (counted in `fresh_fallback`).
 
 **φ-MST (HNSW).** The tree is built during HNSW construction. Before each insertion, one efC
 search runs over the points already inserted. Among the first φ candidates, the point connects to
@@ -127,8 +135,8 @@ CSV columns:
 | `dist_per_query` | distance computations per probe |
 | `qps`, `ms_per_query`, `seconds` | probes per second (single thread), per-probe time, total time |
 | `seed_nodes`, `seeds` | combo: source nodes and unique seeds per probe (reuse methods only) |
-| `fresh_fallback` | probes that fell back to the fresh ACORN-1 query (reuse methods only) |
-| `violations` | returned ids that fail the filter (always 0) |
+| `fresh_fallback` | probes that fell back to the fresh ACORN-1 query (reuse methods and SimJoin) |
+| `violations` | returned ids that fail the filter (always 0; ACORN-1: ids it returned that fail the filter, dropped before the evaluation) |
 | `probes` | number of probes |
 
 ## Running
@@ -139,12 +147,39 @@ Each dataset runs as many search processes in parallel as `JOBS` allows (default
 JOBS=16 ./run.sh 2      # GIST with 16 concurrent search processes
 ```
 
-The grid is 2 filters × 2 k × 7 methods × 5 ef = 140 units. Each unit is independent, the
-reuse methods included, because every (method, ef) run starts from empty results. Each unit
-runs as its own single-threaded process, most expensive first. Wall time therefore keeps
-dropping as `JOBS` grows, up to about 140. `JOBS` is capped automatically at the number of
-cores, and so that the processes fit in 90% of RAM; the effective value is printed and
-written to `env.txt`.
+The grid has 85 units (one method, k and ef each). Units are independent, the reuse methods
+included, because every run starts from empty results. Each unit runs as its own
+single-threaded process, roughly most expensive first. `JOBS` is capped at the number of cores
+and so that the processes fit in 90% of RAM; the effective value is printed and written to
+`env.txt` (one block per start).
+
+To survive a closed terminal, start it detached: `nohup ./run.sh 1 > /dev/null 2>&1 &`, or use `tmux`.
+
+```bash
+tail -f results/sift/logs/run.log                                   # progress
+grep "already done" results/sift/logs/run.log | tail -n 1           # units kept / to run
+awk 'FNR == 2' results/sift/raw/eq_*.csv | wc -l                    # rows on disk
+pkill -f run.sh; pkill -f experiments.sh; pkill "sj_(run|acorn)"    # stop everything
+```
+
+### Updating a server that already has results
+
+```bash
+pkill -f run.sh; pkill -f experiments.sh; pkill "sj_(run|acorn)"    # stop the old version
+git pull
+./run.sh 1                                                          # same command as before
+```
+
+Kept and not repeated: the downloaded vectors (md5 check only), the ground truth, HNSW, NSG and
+trees, and every `eq` row of the current methods in `raw/`. Only the new parts run: the Kruskal
+tree, the ACORN-1 index, and the missing units. `neq` rows and rows of methods that were dropped
+(`hnsw_acorn`, `nsg_acorn`: our own ACORN-1 ports) stay in `raw/` but are left out of the merged CSV.
+
+Latency caveat: versions up to 9d3519f ran only one search at a time, whatever `JOBS` said
+(`jobs_effective=1` in `env.txt`). Rows from such a run were timed on a nearly idle machine, so
+their latency is not directly comparable with rows timed at a higher `JOBS`. Recall and distance
+computations are not affected. For strictly comparable latency, delete those files from `raw/`
+(they are then run again).
 
 Preparation also uses the machine: the ground truth and the NSG build use all cores
 (`THREADS`). The HNSW + φ-MST build is single-threaded by design, because insertion order
@@ -163,14 +198,18 @@ on `JOBS`.
 | `PHI` | number of labels | φ override |
 | `NSG_L`, `NSG_R`, `NSG_C` | 40, 50, 500 | NSG build parameters |
 | `EFS_K10`, `EFS_K100` | as above | ef grids |
+| `POST_K10`, `POST_K100` | `320,640`, `1000,2000` | extra ef of the post-filtering methods |
+| `VBASE_K100` | `100,150` | VBASE's ef at k = 100 |
+| `FILTERS`, `METHODS` | `eq`, all of the above | subset to run |
 
-Rough resources per dataset, scaled from the SIFT1M uniform runs on an i9-13900KF:
+Rough resources per dataset for a full run of the current grid (search times are estimates scaled
+from SIFT1M runs with uniform labels on an i9-13900KF; an update that keeps old rows needs less):
 
 | dataset | disk (`work/` + vectors) | RAM, preparation | RAM per search process | search CPU time | wall time, JOBS = 4 |
 |---|---|---|---|---|---|
-| SIFT | ~4 GB | ~6 GB | ~3 GB | ~50 h | ~15 h |
-| GIST | ~14 GB | ~16 GB | ~10 GB | ~300 h | ~4 days |
-| GloVe | ~6 GB | ~8 GB | ~4 GB | ~100 h | ~1.5 days |
+| SIFT | ~4 GB | ~6 GB | ~3 GB | ~35 h | ~9 h |
+| GIST | ~14 GB | ~16 GB | ~10 GB | ~200 h | ~2 days |
+| GloVe | ~6 GB | ~8 GB | ~4 GB | ~100 h | ~1 day |
 
 Wall time with more processes is roughly the CPU time divided by `JOBS`, until the most
 expensive single unit dominates. Preparation adds about 0.5 h (SIFT), 3 h (GIST) and 1 h
@@ -186,14 +225,16 @@ run.sh                  ./run.sh 1|2|3
 scripts/datasets.sh     dataset table (files, sizes, md5)
 scripts/get_data.sh     download + md5 check
 scripts/glove_to_fvecs.py
-scripts/prepare.sh      ground truth, HNSW + φ-MST, NSG, φ-AMST (+ y0)
-scripts/experiments.sh  the search grid: 140 independent units, JOBS processes at a time
+scripts/prepare.sh      ground truth, HNSW + φ-MST, NSG, φ-AMST (+ y0), Kruskal tree, ACORN-1 index
+scripts/experiments.sh  the search grid: 85 independent units, JOBS processes at a time
 src/sj_common.h         tree format, Kruskal (with forced y0 children), NSG loader + search port, NSG two-hop
 src/sj_gt.cpp           exact ground truth (knn100, eq, neq) + NSG input graph
-src/sj_build.cpp        stage hnsw: HNSW + φ-MST + y0; stage nsg: φ-AMST + y0
-src/sj_run.cpp          the 7 methods
+src/sj_build.cpp        stage hnsw: HNSW + φ-MST + y0; stage nsg: φ-AMST + y0; stage kruskal: SimJoin tree
+src/sj_run.cpp          all methods except ACORN-1
+src/sj_acorn.cpp        the original ACORN-1: index build + search
 third_party/hnswlib     hnswlib (Apache-2.0), unmodified
 third_party/demos       ACORN-repo demo headers: ACORN-1/two-hop search, φ-MST construction, VBASE port
+third_party/faiss       the 15 faiss sources ACORN-1 needs, from guestrin-lab/ACORN (MIT), unmodified
 third_party/nsg         GitHub ZJULearning/nsg (MIT), unmodified; boost stand-in in third_party/compat
 data/attr               VecBench label columns
 ```

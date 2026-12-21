@@ -19,7 +19,12 @@ BOOST_INC := $(shell echo '$(HASH)include <boost/dynamic_bitset.hpp>' | $(CXX) -
 TCMALLOC  := $(shell echo 'int main(){}' | $(CXX) -x c++ - -o /dev/null -ltcmalloc >/dev/null 2>&1 && echo -ltcmalloc)
 NSG_SRC   := third_party/nsg/src/index.cpp third_party/nsg/src/index_nsg.cpp third_party/nsg/tests/test_nsg_index.cpp
 
-all: build/sj_gt build/sj_build build/sj_run build/test_nsg_index
+# the original ACORN-1: the 15 faiss sources it needs, from github.com/guestrin-lab/ACORN
+# (third_party/faiss, unmodified), with ACORN's own Release flags; no BLAS needed
+FAISS_FLAGS := -O3 -DNDEBUG -std=gnu++17 -fopenmp -DFINTEGER=int -Ithird_party -w
+FAISS_OBJ   := $(patsubst third_party/faiss/%.cpp,build/faiss/%.o,$(wildcard third_party/faiss/*.cpp third_party/faiss/*/*.cpp))
+
+all: build/sj_gt build/sj_build build/sj_run build/sj_acorn build/test_nsg_index
 
 build/sj_gt: src/sj_gt.cpp $(DEPS)
 	@mkdir -p build
@@ -31,6 +36,11 @@ build/sj_build: src/sj_build.cpp $(DEPS)
 build/sj_run: src/sj_run.cpp $(DEPS)
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(INC) -o $@ $<
+build/faiss/%.o: third_party/faiss/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(FAISS_FLAGS) -c -o $@ $<
+build/sj_acorn: src/sj_acorn.cpp third_party/compat/faiss_blas_stubs.cpp $(FAISS_OBJ) $(DEPS)
+	$(CXX) $(CXXFLAGS) $(INC) -Wno-comment -DFINTEGER=int -o $@ $< third_party/compat/faiss_blas_stubs.cpp $(FAISS_OBJ) -lpthread -lm
 build/test_nsg_index: $(NSG_SRC) $(wildcard third_party/nsg/include/efanna2e/*.h)
 	@mkdir -p build
 	$(CXX) $(NSG_FLAGS) $(BOOST_INC) -Ithird_party/nsg/include -o $@ $(NSG_SRC) $(TCMALLOC)

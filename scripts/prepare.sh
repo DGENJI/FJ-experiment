@@ -4,19 +4,20 @@
 #       || HNSW + phi-MST                                     (1 thread)
 #   [2] GitHub NSG from the exact 100-NN graph (L=40 R=50 C=500)
 #   [3] phi-AMST on the kNN graph
+#   [4] SimJoin's Kruskal tree on the kNN graph; the original ACORN-1 index (all threads)
 #   y0 insertion (forced children) is part of [1]'s HNSW stage and of [3].
 # A stage is skipped when its outputs from an earlier, completed run exist.
 #   scripts/prepare.sh NAME BASE.fvecs ATTR.ivecs WORK LOGDIR
 set -euo pipefail
 cd "$(dirname "$0")/.."
 NAME=$1 BASE=$2 ATTR=$3 W=$4 LOG=$5
-THREADS=${THREADS:-$(nproc)}
+THREADS=${THREADS:-$(nproc --all)}
 NSG_L=${NSG_L:-40} NSG_R=${NSG_R:-50} NSG_C=${NSG_C:-500}
 mkdir -p "$W/gt" "$W/index" "$W/trees" "$LOG"
 ts() { date '+%F %T'; }
 export MKL_THREADING_LAYER=GNU
 
-echo "$(ts) [$NAME] [1/3] exact ground truth + kNN graph ($((THREADS > 2 ? THREADS - 1 : 1)) threads) || HNSW + phi-MST (1 thread)"
+echo "$(ts) [$NAME] [1/4] exact ground truth + kNN graph ($((THREADS > 2 ? THREADS - 1 : 1)) threads) || HNSW + phi-MST (1 thread)"
 GT=""; HB=""
 if [ ! -f "$W/gt/.done" ]; then
   ( OMP_NUM_THREADS=$((THREADS > 2 ? THREADS - 1 : 1)) ./build/sj_gt "$BASE" "$ATTR" "$W/gt" > "$LOG/prep_gt.log" 2>&1 \
@@ -31,19 +32,31 @@ if [ -n "$GT" ]; then wait $GT || { echo "ground truth FAILED, see $LOG/prep_gt.
 if [ -n "$HB" ]; then wait $HB || { echo "HNSW build FAILED, see $LOG/prep_hnsw.log"; exit 1; }
   echo "$(ts)   HNSW + phi-MST done"; fi
 
-echo "$(ts) [$NAME] [2/3] GitHub NSG from the exact 100-NN graph (L=$NSG_L R=$NSG_R C=$NSG_C)"
+echo "$(ts) [$NAME] [2/4] GitHub NSG from the exact 100-NN graph (L=$NSG_L R=$NSG_R C=$NSG_C)"
 if [ ! -f "$W/index/.nsg_done" ]; then
   OMP_NUM_THREADS=$THREADS ./build/test_nsg_index "$BASE" "$W/gt/knn100.graph" $NSG_L $NSG_R $NSG_C "$W/index/nsg.nsg" \
     > "$LOG/prep_nsg.log" 2>&1 || { echo "NSG FAILED, see $LOG/prep_nsg.log"; exit 1; }
   touch "$W/index/.nsg_done"; tail -2 "$LOG/prep_nsg.log"
 else echo "  NSG: done earlier"; fi
 
-echo "$(ts) [$NAME] [3/3] phi-AMST on the kNN graph"
+echo "$(ts) [$NAME] [3/4] phi-AMST on the kNN graph"
 if [ ! -f "$W/trees/.nsg_done" ]; then
   OMP_NUM_THREADS=1 ./build/sj_build nsg "$BASE" "$W" "$ATTR" > "$LOG/prep_amst.log" 2>&1 \
     || { echo "phi-AMST FAILED, see $LOG/prep_amst.log"; exit 1; }
   touch "$W/trees/.nsg_done"
 else echo "  phi-AMST: done earlier"; fi
-grep -hE '^(PHIMST|PHIAMST|Y0FORCE|TREE)' "$LOG/prep_hnsw.log" "$LOG/prep_amst.log" > "$LOG/prep_trees.log" || true
+
+echo "$(ts) [$NAME] [4/4] SimJoin Kruskal tree, then the ACORN-1 index (faiss)"
+if [ ! -f "$W/trees/.kruskal_done" ]; then
+  OMP_NUM_THREADS=1 ./build/sj_build kruskal "$BASE" "$W" "$ATTR" > "$LOG/prep_kruskal.log" 2>&1 \
+    || { echo "Kruskal tree FAILED, see $LOG/prep_kruskal.log"; exit 1; }
+  touch "$W/trees/.kruskal_done"
+else echo "  Kruskal tree: done earlier"; fi
+if [ ! -f "$W/index/.acorn1_done" ]; then
+  OMP_NUM_THREADS=$THREADS ./build/sj_acorn build "$W" "$BASE" > "$LOG/prep_acorn1.log" 2>&1 \
+    || { echo "ACORN-1 build FAILED, see $LOG/prep_acorn1.log"; exit 1; }
+  touch "$W/index/.acorn1_done"; grep ACORN1_BUILD "$LOG/prep_acorn1.log"
+else echo "  ACORN-1 index: done earlier"; fi
+grep -hE '^(PHIMST|PHIAMST|Y0FORCE|TREE)' "$LOG/prep_hnsw.log" "$LOG/prep_amst.log" "$LOG/prep_kruskal.log" > "$LOG/prep_trees.log" || true
 cat "$LOG/prep_trees.log" | cut -c1-240
 echo "$(ts) [$NAME] prepare done"

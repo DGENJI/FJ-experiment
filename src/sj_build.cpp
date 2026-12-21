@@ -35,8 +35,16 @@
  *   Because selectivity is filter-specific, eq and neq get separate trees; they
  *   differ only in y0's children.
  *
+ * Stage "kruskal"   (needs gt/knn100.* and the NSG index)
+ *   SimJoin's own window order (simjoin_core.h build_window_order), on NSG's
+ *   side: Kruskal over the exact 100-NN graph plus an edge (i, y0) of weight
+ *   d(x_i, y0) for EVERY i, rooted at y0 = the NSG navigating node. Labels are
+ *   not used. A child of y0 runs an independent query.
+ *     -> trees/kruskal_nsg.tree
+ *
  *   sj_build hnsw BASE WORK ATTR.ivecs
  *   sj_build nsg  BASE WORK ATTR.ivecs
+ *   sj_build kruskal BASE WORK ATTR.ivecs
  *   env: M (32) EFC (200) Y0_EF (200) Y0_K (100) Y0_FORCE (10) PHI (#labels)
  */
 #include <sys/stat.h>
@@ -109,7 +117,7 @@ std::vector<int> forced_children(const std::vector<uint32_t>& y0win, const std::
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    if (argc < 5) { fprintf(stderr, "usage: %s hnsw|nsg BASE WORK ATTR.ivecs\n", argv[0]); return 2; }
+    if (argc < 5) { fprintf(stderr, "usage: %s hnsw|nsg|kruskal BASE WORK ATTR.ivecs\n", argv[0]); return 2; }
     const std::string stage = argv[1], work = argv[3];
     const size_t M = (size_t)sj::envlist("M", {32})[0];
     const size_t EFC = (size_t)sj::envlist("EFC", {200})[0];
@@ -206,6 +214,28 @@ int main(int argc, char** argv) {
             t.save(work + "/trees/phiamst_nsg_" + filt + ".tree");
             print_tree("phiamst_nsg", filt, t, ks, describe(t, lab, X, d, fn, prm));
         }
+    } else if (stage == "kruskal") {
+        sj::NSG g = sj::load_nsg(work + "/index/nsg.nsg", n);
+        const int y0 = (int)g.ep;
+        std::vector<sj::Edge> E;
+        {
+            size_t kn, kk, kn2, kk2;
+            std::vector<int> KI = sj::read_vecs<int>(work + "/gt/knn100.ivecs", &kn, &kk);
+            std::vector<float> KD = sj::read_vecs<float>(work + "/gt/knn100.fvecs", &kn2, &kk2);
+            if (kn != n || kn2 != n || kk != kk2) { fprintf(stderr, "knn graph shape mismatch\n"); return 1; }
+            E.reserve(n * kk + n);
+            for (size_t v = 0; v < n; v++)
+                for (size_t r = 0; r < kk; r++) {
+                    int u = KI[v * kk + r];
+                    if (u >= 0) E.push_back({KD[v * kk + r], (int)v, u});
+                }
+        }
+        const float* yv = X + (size_t)y0 * d;
+        for (size_t i = 0; i < n; i++) E.push_back({fn(X + i * d, yv, prm), (int)i, (int)n});
+        sj::KruskalStats ks;
+        sj::Tree t = sj::kruskal_tree(E, n, y0, {}, &ks);
+        t.save(work + "/trees/kruskal_nsg.tree");
+        print_tree("kruskal_nsg", "any", t, ks, describe(t, lab, X, d, fn, prm));
     } else {
         fprintf(stderr, "unknown stage %s\n", stage.c_str()); return 2;
     }

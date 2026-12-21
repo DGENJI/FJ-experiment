@@ -13,6 +13,12 @@
  *   hnsw_reuse   phi-MST order (tree of that filter); seeds = combo; two-hop on HNSW level 0
  *   nsg_reuse    phi-AMST order (tree of that filter); seeds = combo; two-hop on NSG
  *   vbase        VBASE (relaxed monotonicity) on HNSW, term_cond = 50
+ *   vbase_tc<N>  the same with term_cond = N (run at ef = k)
+ *   nsg_simjoin_post   SimJoin on NSG: Kruskal tree on the exact 100-NN graph
+ *                (+ y0 edges), seeds = the parent's results only, unfiltered
+ *                NSG search (pool L=ef), keep the first k passers. A child of y0,
+ *                or of a parent without results, runs nsg_post (fresh_fallback).
+ * (The original ACORN-1, faiss_acorn1, is a separate program: sj_acorn.cpp.)
  *
  * Reuse ("my version"): no descent and no fresh init -- the search starts on the
  * bottom layer directly from the ancestors' results. Combo (2-step) seeds are
@@ -33,7 +39,7 @@
  * processes. Rows already in OUT.csv are skipped (resume).
  *
  *   sj_run WORK BASE ATTR.ivecs NAME OUT.csv
- *   env: FILTERS (eq,neq) KS (10,100) EFS_K10 EFS_K100 METHODS (all)
+ *   env: FILTERS (eq) KS (10,100) EFS_K10 EFS_K100 METHODS (all)
  *        NPROBE (all; pilot: first n probes of each order) VBASE_TC (50)
  *        M (32) EFC (200) EVAL_THREADS (2)
  */
@@ -67,11 +73,11 @@ int main(int argc, char** argv) {
     if (argc < 6) { fprintf(stderr, "usage: %s WORK BASE ATTR.ivecs NAME OUT.csv\n", argv[0]); return 2; }
     const std::string data = argv[1], name = argv[4], outcsv = argv[5];
     const size_t M = (size_t)sj::envlist("M", {32})[0], EFC = (size_t)sj::envlist("EFC", {200})[0];
-    const auto filters = split(sj::envstr("FILTERS", "eq,neq"));
+    const auto filters = split(sj::envstr("FILTERS", "eq"));
     const auto ks = sj::envlist("KS", {10, 100});
     const auto efs10 = sj::envlist("EFS_K10", {10, 20, 40, 80, 160});
     const auto efs100 = sj::envlist("EFS_K100", {100, 150, 200, 300, 500});
-    const auto methods = split(sj::envstr("METHODS", "hnsw_post,nsg_post,hnsw_acorn,nsg_acorn,hnsw_reuse,nsg_reuse,vbase"));
+    const auto methods = split(sj::envstr("METHODS", "hnsw_post,nsg_post,nsg_simjoin_post,hnsw_reuse,nsg_reuse,vbase"));
     const size_t TC = (size_t)sj::envlist("VBASE_TC", {50})[0];
     const int EVT = (int)sj::envlist("EVAL_THREADS", {2})[0];
     double t0 = bench::elapsed();
@@ -88,6 +94,9 @@ int main(int argc, char** argv) {
         if (hy.index.getExternalLabel((tableint)i) != i) { fprintf(stderr, "internal id != row\n"); return 1; }
     sj::NSG g = sj::load_nsg(data + "/index/nsg.nsg", n);
     sj::Tree th, tn;                    // the trees of the current filter
+    sj::Tree tk;                        // SimJoin's tree (label-independent)
+    for (const std::string& m : methods)
+        if (m == "nsg_simjoin_post" && !tk.load(data + "/trees/kruskal_nsg.tree")) { fprintf(stderr, "missing tree kruskal_nsg\n"); return 1; }
     auto fn = hy.space.get_dist_func(); void* prm = hy.space.get_dist_func_param();
     sj::Visited vis(n), dd(n);
     std::mt19937 rng(20261217);
@@ -133,8 +142,9 @@ int main(int argc, char** argv) {
                 for (const std::string& meth : methods) {
                     std::string key = filt + "," + std::to_string(k) + "," + meth + "," + std::to_string(ef);
                     if (done.count(key)) { printf("  [skip] %s\n", key.c_str()); continue; }
-                    const bool reuse = meth == "hnsw_reuse" || meth == "nsg_reuse";
-                    const sj::Tree* T = meth == "hnsw_reuse" ? &th : meth == "nsg_reuse" ? &tn : nullptr;
+                    const bool reuse = meth == "hnsw_reuse" || meth == "nsg_reuse" || meth == "nsg_simjoin_post";
+                    const sj::Tree* T = meth == "hnsw_reuse" ? &th : meth == "nsg_reuse" ? &tn
+                                      : meth == "nsg_simjoin_post" ? &tk : nullptr;
                     const std::vector<int>& order = T ? T->order : nat;
                     std::fill(WN.begin(), WN.end(), 0);
                     double seed_nodes = 0, seeds_tot = 0; size_t fresh = 0;
@@ -189,6 +199,20 @@ int main(int argc, char** argv) {
                             store(x, sj::nsg_twohop(c, q, k, ef, keep, init));
                         } else if (meth == "vbase") {
                             store(x, vbase::search(hy.index, q, k, ef, TC, keep, vws));
+                        } else if (meth.rfind("vbase_tc", 0) == 0) {
+                            store(x, vbase::search(hy.index, q, k, ef, std::stoul(meth.substr(8)), keep, vws));
+                        } else if (meth == "nsg_simjoin_post") {
+                            const int p = T->parent[x];
+                            vis.next(); std::vector<uint32_t> init;
+                            if (p >= 0 && WN[p] > 0) {
+                                const uint32_t* w = W.data() + (size_t)p * k;
+                                for (uint32_t i = 0; i < WN[p]; i++) if (!vis.test_set(w[i])) init.push_back(w[i]);
+                                seed_nodes += 1; seeds_tot += init.size();
+                            } else { fresh++; sj::nsg_fresh_init(c, ef, init); }
+                            auto pool = sj::nsg_pool(c, q, ef, init);
+                            std::vector<uint32_t> out;
+                            for (const sj::Nb& b : pool) if (keep(b.id)) { out.push_back(b.id); if (out.size() == k) break; }
+                            store(x, out);
                         } else if (meth == "hnsw_reuse") {
                             size_t nodes = combo(*T, x);
                             if (raw.empty()) {
