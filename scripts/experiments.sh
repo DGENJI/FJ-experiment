@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 NAME=$1 BASE=$2 ATTR=$3 W=$4 RES=$5
 JOBS=${JOBS:-4}
 FILTERS=${FILTERS:-eq} KS=${KS:-10,100}
-METHODS=${METHODS:-vbase,faiss_acorn1,hnsw_reuse,nsg_reuse,vbase_tc20,vbase_tc5,vbase_tc1,nsg_simjoin_post,nsg_post,hnsw_post}
+METHODS=${METHODS:-vbase,vbase_tc1,faiss_acorn1,hnsw_reuse,nsg_reuse,nsg_simjoin_post,nsg_post,hnsw_post}
 EFS_K10=${EFS_K10:-10,20,40,80,160}
 EFS_K100=${EFS_K100:-100,150,200,300,500}
 POST_K10=${POST_K10-320,640}            # extra ef of the *_post methods (post-filtering needs ef ~ k / selectivity)
@@ -42,7 +42,7 @@ echo "jobs_effective=$JOBS" >> "$RES/env.txt"
 efs_of() {   # METHOD K -> its ef list, largest first
   local m=$1 k=$2 l
   case $m in
-    vbase_tc*) l=$k ;;                                       # the term_cond sweep runs at ef = k
+    vbase_tc*) l=$k ;;                                       # VBASE at its minimum latency: term_cond = 1, ef = k
     vbase)     [ $k = 10 ] && l=$EFS_K10 || l=$VBASE_K100 ;;
     *_post)    [ $k = 10 ] && l=$EFS_K10,$POST_K10 || l=$EFS_K100,$POST_K100 ;;
     *)         [ $k = 10 ] && l=$EFS_K10 || l=$EFS_K100 ;;

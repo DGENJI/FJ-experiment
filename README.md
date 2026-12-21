@@ -24,7 +24,7 @@ and result rows that already exist are kept (see *Updating*). Results go to
   shows which one was found.
 - Optional: Boost and tcmalloc. GitHub NSG uses them when present, as its CMake build does.
   Without Boost, a minimal `dynamic_bitset` stand-in is used; it gives a byte-identical NSG graph.
-- `curl`, `tar`, `unzip`, and `python3` with numpy (only for converting GloVe).
+- `curl`, `tar`, and `python3` with numpy (only for converting GloVe).
 
 The vectors are not in this repository because they are too large (0.5–3.8 GB each).
 `scripts/get_data.sh`, called by `run.sh`, downloads them from the original sources and
@@ -52,7 +52,7 @@ y0 rule described below differ.
 | k | 10, 100 |
 | ef / L | k = 10: 10, 20, 40, 80, 160; k = 100: 100, 150, 200, 300, 500 |
 | post-filtering (1, 2, 3) | also ef = 320, 640 (k = 10) and 1000, 2000 (k = 100): its recall is about ef × selectivity / k |
-| VBASE | k = 100: only ef = 100 and 150 (the larger ones take most of the run); plus term_cond = 1, 5, 20 at ef = k |
+| VBASE | default term_cond = 50 at every ef for k = 10, and ef = 100 and 150 for k = 100 (larger ones take most of the run); plus its minimum-latency setting, term_cond = 1 at ef = k |
 | φ | the number of labels: 500 |
 | HNSW | M = 32, efC = 200, built single-threaded in row order |
 | NSG | GitHub ZJULearning/nsg, unmodified, L = 40, R = 50, C = 500, built from the exact 100-NN graph |
@@ -67,7 +67,7 @@ y0 rule described below differ.
 | 4 | `faiss_acorn1` | the original ACORN-1: its own graph and its own search |
 | 5 | `hnsw_reuse` | reuse + combo + two-hop on HNSW level 0, φ-MST order |
 | 6 | `nsg_reuse` | reuse + combo + two-hop on NSG, φ-AMST order |
-| 7 | `vbase`, `vbase_tc<N>` | VBASE (relaxed monotonicity) on HNSW, term_cond = 50; `_tc<N>`: term_cond = N |
+| 7 | `vbase`, `vbase_tc1` | VBASE (relaxed monotonicity) on HNSW, one method and one curve: `vbase` rows use the default term_cond = 50, `vbase_tc1` rows are the same search with term_cond = 1, its minimum latency |
 
 **Reuse + combo (5, 6).** Probes run in BFS order of the tree. There is no descent and no fresh
 init: the two-hop search starts on the bottom layer from the union of three result sets:
@@ -147,7 +147,7 @@ Each dataset runs as many search processes in parallel as `JOBS` allows (default
 JOBS=16 ./run.sh 2      # GIST with 16 concurrent search processes
 ```
 
-The grid has 85 units (one method, k and ef each). Units are independent, the reuse methods
+The grid has 81 units (one method, k and ef each). Units are independent, the reuse methods
 included, because every run starts from empty results. Each unit runs as its own
 single-threaded process, roughly most expensive first. `JOBS` is capped at the number of cores
 and so that the processes fit in 90% of RAM; the effective value is printed and written to
@@ -226,7 +226,7 @@ scripts/datasets.sh     dataset table (files, sizes, md5)
 scripts/get_data.sh     download + md5 check
 scripts/glove_to_fvecs.py
 scripts/prepare.sh      ground truth, HNSW + φ-MST, NSG, φ-AMST (+ y0), Kruskal tree, ACORN-1 index
-scripts/experiments.sh  the search grid: 85 independent units, JOBS processes at a time
+scripts/experiments.sh  the search grid: 81 independent units, JOBS processes at a time
 src/sj_common.h         tree format, Kruskal (with forced y0 children), NSG loader + search port, NSG two-hop
 src/sj_gt.cpp           exact ground truth (knn100, eq, neq) + NSG input graph
 src/sj_build.cpp        stage hnsw: HNSW + φ-MST + y0; stage nsg: φ-AMST + y0; stage kruskal: SimJoin tree
