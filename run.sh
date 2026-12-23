@@ -3,6 +3,7 @@
 #   ./run.sh 1      # SIFT1M   (1,000,000 x 128)
 #   ./run.sh 2      # GIST1M   (1,000,000 x 960)
 #   ./run.sh 3      # GloVe1.2M (1,193,514 x 200)
+#   ./run.sh 4      # DEEP1M    (1,000,000 x 96; first 1M of DEEP10M)
 # Steps: build -> fetch + verify vectors -> ground truth, HNSW + phi-MST, NSG,
 # phi-AMST, Kruskal tree, ACORN-1 index -> the searches (eq; k x method x ef).
 # Re-running resumes: vectors, prepared data and result rows that exist are kept.

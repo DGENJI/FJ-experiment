@@ -8,6 +8,7 @@ drawn from Zipf(s = 1.2), so the selectivity varies from probe to probe.
 ./run.sh 1      # SIFT1M     1,000,000 x 128
 ./run.sh 2      # GIST1M     1,000,000 x 960
 ./run.sh 3      # GloVe1.2M  1,193,514 x 200
+./run.sh 4      # DEEP1M     1,000,000 x 96 (first 1M rows of DEEP10M)
 ```
 
 One command per dataset does everything: build, fetch and verify the vectors, prepare,
@@ -24,7 +25,7 @@ and result rows that already exist are kept (see *Updating*). Results go to
   shows which one was found.
 - Optional: Boost and tcmalloc. GitHub NSG uses them when present, as its CMake build does.
   Without Boost, a minimal `dynamic_bitset` stand-in is used; it gives a byte-identical NSG graph.
-- `curl`, `tar`, and `python3` with numpy (only for converting GloVe).
+- `curl`, `tar`, and `python3` (numpy only for converting GloVe).
 
 The vectors are not in this repository because they are too large (0.5–3.8 GB each).
 `scripts/get_data.sh`, called by `run.sh`, downloads them from the original sources and
@@ -35,11 +36,15 @@ checks their md5 against the exact files these experiments were designed on:
 | 1 | SIFT | `ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz` | `469e2c5345fa5c655db16305970e0b42` |
 | 2 | GIST | `ftp://ftp.irisa.fr/local/texmex/corpus/gist.tar.gz` | `b77185fcf47fde607da6343d435165d8` |
 | 3 | GloVe | `http://downloads.cs.stanford.edu/nlp/data/glove.twitter.27B.zip`, 200-d file → fvecs (zip md5 `2d4ef08e896a46cd1bacedd0be5d0e75`) | `7cca61133aad78c43aa92d9990c16c72` |
+| 4 | DEEP1M | first 1,000,000 rows of `https://storage.yandexcloud.net/yandex-research/ann-datasets/DEEP/base.10M.fbin` (HTTP range request, 384 MB; md5 of that part `2121c8770e0014a303aa4db76df461de`) → fvecs | `c92533883bdb0a52b54272b23806bae5` |
 
 If a server already has the file, set `DATA_SRC=/dir` (or `user@host:/dir`) and it is copied
 instead of downloaded. The attributes are in the repository, in `data/attr/<dataset>.ivecs`
 (int32 count, then one int32 label per row). They are VecBench's own columns, unchanged:
 SIFT and GIST share the same column, and all 500 labels occur in each dataset.
+VecBench has no DEEP dataset; DEEP1M (also 1,000,000 rows) uses that same SIFT/GIST column.
+VecBench draws the labels at random (Zipf), independently of the vectors, so any 1M-row
+dataset can take this column, and DEEP1M has exactly the label distribution of SIFT and GIST.
 
 ## Experiment setting
 
@@ -221,10 +226,11 @@ To restart a dataset from scratch, delete `work/<dataset>` and `results/<dataset
 ## Layout
 
 ```
-run.sh                  ./run.sh 1|2|3
+run.sh                  ./run.sh 1|2|3|4
 scripts/datasets.sh     dataset table (files, sizes, md5)
 scripts/get_data.sh     download + md5 check
 scripts/glove_to_fvecs.py
+scripts/fbin_to_fvecs.py  DEEP: first N rows of an .fbin file -> fvecs (standard library only)
 scripts/prepare.sh      ground truth, HNSW + φ-MST, NSG, φ-AMST (+ y0), Kruskal tree, ACORN-1 index
 scripts/experiments.sh  the search grid: 81 independent units, JOBS processes at a time
 src/sj_common.h         tree format, Kruskal (with forced y0 children), NSG loader + search port, NSG two-hop
@@ -236,5 +242,5 @@ third_party/hnswlib     hnswlib (Apache-2.0), unmodified
 third_party/demos       ACORN-repo demo headers: ACORN-1/two-hop search, φ-MST construction, VBASE port
 third_party/faiss       the 15 faiss sources ACORN-1 needs, from guestrin-lab/ACORN (MIT), unmodified
 third_party/nsg         GitHub ZJULearning/nsg (MIT), unmodified; boost stand-in in third_party/compat
-data/attr               VecBench label columns
+data/attr               VecBench label columns (deep.ivecs = the SIFT/GIST column)
 ```
