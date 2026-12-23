@@ -1,9 +1,12 @@
 /*
- * sj_run.cpp -- the filtered self-join on one dataset.
+ * sj_run.cpp -- the filtered join on one dataset.
  *
- * X = Y = BASE. For every x: the k nearest y != x that pass the filter
+ * Self-join: X = Y = BASE. For every x: the k nearest y != x that pass the filter
  *   eq   label[y] == label[x]          neq  label[y] != label[x]
  * (self-pairs are excluded by the predicate itself, for every method).
+ * Two-set join (YBASE YATTR given): X = BASE are the probes, Y = YBASE the data;
+ * the graphs (HNSW, NSG) are over Y, the trees over X, results are Y ids, and
+ * nothing is excluded.
  *
  * Methods (all single-threaded, one probe at a time, every distance counted):
  *   hnsw_post    HNSW descent + beam(ef), keep the first k passers
@@ -38,7 +41,7 @@
  * method is independent of the others, so the grid can be split across
  * processes. Rows already in OUT.csv are skipped (resume).
  *
- *   sj_run WORK BASE ATTR.ivecs NAME OUT.csv
+ *   sj_run WORK BASE ATTR.ivecs NAME OUT.csv [YBASE YATTR]
  *   env: FILTERS (eq) KS (10,100) EFS_K10 EFS_K100 METHODS (all)
  *        NPROBE (all; pilot: first n probes of each order) VBASE_TC (50)
  *        M (32) EFC (200) EVAL_THREADS (2)
@@ -55,7 +58,7 @@
 
 namespace {
 
-struct Keep {
+struct Keep {                    // lab: data-side labels; x = UINT32_MAX in a two-set join (nothing excluded)
     const int* lab; int xl; uint32_t x; bool eq;
     inline bool operator()(unsigned int y) const { return ((lab[y] == xl) == eq) && y != x; }
 };
@@ -70,7 +73,8 @@ std::vector<std::string> split(const std::string& s) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    if (argc < 6) { fprintf(stderr, "usage: %s WORK BASE ATTR.ivecs NAME OUT.csv\n", argv[0]); return 2; }
+    if (argc != 6 && argc != 8) { fprintf(stderr, "usage: %s WORK BASE ATTR.ivecs NAME OUT.csv [YBASE YATTR]\n", argv[0]); return 2; }
+    const bool self = argc == 6;
     const std::string data = argv[1], name = argv[4], outcsv = argv[5];
     const size_t M = (size_t)sj::envlist("M", {32})[0], EFC = (size_t)sj::envlist("EFC", {200})[0];
     const auto filters = split(sj::envstr("FILTERS", "eq"));
@@ -85,26 +89,34 @@ int main(int argc, char** argv) {
     size_t d, n;
     float* X = bench::fvecs_read(argv[2], &d, &n);
     const size_t NP = std::min(n, (size_t)sj::envlist("NPROBE", {(double)n})[0]);
-    std::vector<int> lab = bench::read_attributes(argv[3]);
-    if (lab.size() != n) { fprintf(stderr, "attribute count mismatch\n"); return 1; }
+    std::vector<int> labx = bench::read_attributes(argv[3]);
+    if (labx.size() != n) { fprintf(stderr, "attribute count mismatch\n"); return 1; }
+    size_t ny = n, dy = d; float* Yv = X; std::vector<int> laby_own;   // data side; = X for a self-join
+    if (!self) {
+        Yv = bench::fvecs_read(argv[6], &dy, &ny);
+        laby_own = bench::read_attributes(argv[7]);
+        if (dy != d || laby_own.size() != ny) { fprintf(stderr, "%s / %s: dimension or attribute count mismatch\n", argv[6], argv[7]); return 1; }
+    }
+    const std::vector<int>& lab = self ? labx : laby_own;   // labels of the data side
     char hpath[512]; snprintf(hpath, sizeof(hpath), "%s/index/hnsw_M%zu_efc%zu.bin", data.c_str(), M, EFC);
-    bench::HnswIndex hy(d, n, M, EFC);
-    hy.index.loadIndex(hpath, &hy.space, n);
-    for (size_t i = 0; i < n; i += 9973)
+    bench::HnswIndex hy(d, ny, M, EFC);
+    hy.index.loadIndex(hpath, &hy.space, ny);
+    for (size_t i = 0; i < ny; i += 9973)
         if (hy.index.getExternalLabel((tableint)i) != i) { fprintf(stderr, "internal id != row\n"); return 1; }
-    sj::NSG g = sj::load_nsg(data + "/index/nsg.nsg", n);
+    sj::NSG g = sj::load_nsg(data + "/index/nsg.nsg", ny);
     sj::Tree th, tn;                    // the trees of the current filter
     sj::Tree tk;                        // SimJoin's tree (label-independent)
     for (const std::string& m : methods)
         if (m == "nsg_simjoin_post" && !tk.load(data + "/trees/kruskal_nsg.tree")) { fprintf(stderr, "missing tree kruskal_nsg\n"); return 1; }
     auto fn = hy.space.get_dist_func(); void* prm = hy.space.get_dist_func_param();
-    sj::Visited vis(n), dd(n);
+    sj::Visited vis(ny), dd(ny);
     std::mt19937 rng(20261217);
-    sj::NsgCtx c{X, d, fn, prm, &g, &vis, &rng};
+    sj::NsgCtx c{Yv, d, fn, prm, &g, &vis, &rng};
     vbase::Workspace vws;
     std::vector<int> nat(n); std::iota(nat.begin(), nat.end(), 0);
-    printf("[%.1f s] %s  n=%zu d=%zu probes=%zu  HNSW ep=%u maxlevel=%d  NSG ep=%u width=%u\n",
-           bench::elapsed() - t0, name.c_str(), n, d, NP, hy.index.enterpoint_node_, hy.index.maxlevel_, g.ep, g.width);
+    printf("[%.1f s] %s  %s n=%zu%s d=%zu probes=%zu  HNSW ep=%u maxlevel=%d  NSG ep=%u width=%u\n",
+           bench::elapsed() - t0, name.c_str(), self ? "self-join" : "two-set join", n,
+           self ? "" : (" ny=" + std::to_string(ny)).c_str(), d, NP, hy.index.enterpoint_node_, hy.index.maxlevel_, g.ep, g.width);
 
     // resume: rows already in the CSV are skipped
     std::set<std::string> done;
@@ -134,6 +146,8 @@ int main(int argc, char** argv) {
         for (const std::string& m : methods) { need_h |= m == "hnsw_reuse"; need_n |= m == "nsg_reuse"; }
         if ((need_h && !th.load(data + "/trees/phimst_hnsw_" + filt + ".tree")) ||
             (need_n && !tn.load(data + "/trees/phiamst_nsg_" + filt + ".tree"))) { fprintf(stderr, "missing tree\n"); return 1; }
+        if ((need_h && th.parent.size() != n) || (need_n && tn.parent.size() != n) ||
+            (!tk.parent.empty() && tk.parent.size() != n)) { fprintf(stderr, "tree size != number of probes\n"); return 1; }
         printf("[%.1f s] k=%zu filter %s: GT %zu x %zu loaded; trees: hnsw y0=%d kids=%zu, nsg y0=%d kids=%zu\n",
                bench::elapsed() - t0, k, filt.c_str(), gn, gk, th.y0, th.y0kids.size(), tn.y0, tn.y0kids.size());
             const auto& efs = k <= 10 ? efs10 : efs100;
@@ -183,7 +197,7 @@ int main(int argc, char** argv) {
                     for (size_t oi = 0; oi < NP; oi++) {
                         const uint32_t x = (uint32_t)order[oi];
                         const float* q = X + (size_t)x * d;
-                        Keep keep{lab.data(), lab[x], x, eq};
+                        Keep keep{lab.data(), labx[x], self ? x : UINT32_MAX, eq};
                         if (meth == "hnsw_post") {
                             store(x, filtered_slide_if(hy.index, q, k, ef, {}, keep, FilterMode::POST));
                         } else if (meth == "hnsw_acorn") {
@@ -252,9 +266,9 @@ int main(int argc, char** argv) {
                         size_t h = 0, hid = 0;
                         for (uint32_t i = 0; i < WN[x]; i++) {
                             const uint32_t y = W[(size_t)x * k + i];
-                            const bool pass = ((lab[y] == lab[x]) == eq) && y != x;
+                            const bool pass = y < ny && ((lab[y] == labx[x]) == eq) && !(self && y == x);
                             if (!pass) { viol++; continue; }
-                            if (fn(X + (size_t)x * d, X + (size_t)y * d, prm) <= thr) h++;
+                            if (fn(X + (size_t)x * d, Yv + (size_t)y * d, prm) <= thr) h++;
                             for (size_t j = 0; j < k; j++) if ((uint32_t)gi[j] == y) { hid++; break; }
                         }
                         hits += std::min(h, kx); hits_id += hid; denom += kx;

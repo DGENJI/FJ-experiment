@@ -6,12 +6,16 @@
 # Each unit writes RES/raw/<filter>_k<k>_<method>_ef<ef>.csv. A unit whose file
 # already holds its row is NOT run again -- rows from earlier versions of this
 # repository count too.
-#   scripts/experiments.sh NAME BASE.fvecs ATTR.ivecs WORK RES
+#   scripts/experiments.sh NAME BASE.fvecs ATTR.ivecs WORK RES [YBASE.fvecs YATTR.ivecs]
+#   (YBASE YATTR: two-set join, X = BASE probes, Y = YBASE data)
 # env: JOBS (4; capped by the number of cores and by 90% of RAM), FILTERS (eq),
+#      SHARED_POOL=<lock file>: JOBS counts all of this user's sj_run / sj_acorn processes,
+#      so several experiments.sh (DEEP1M's label sets) share one pool,
 #      KS (10,100), METHODS, EFS_K10, EFS_K100, POST_K10, POST_K100, VBASE_K100
 set -uo pipefail
 cd "$(dirname "$0")/.."
 NAME=$1 BASE=$2 ATTR=$3 W=$4 RES=$5
+YARGS=(); [ -n "${6:-}" ] && YARGS=("$6" "$7")
 JOBS=${JOBS:-4}
 FILTERS=${FILTERS:-eq} KS=${KS:-10,100}
 METHODS=${METHODS:-vbase,vbase_tc1,faiss_acorn1,hnsw_reuse,nsg_reuse,nsg_simjoin_post,nsg_post,hnsw_post}
@@ -27,7 +31,7 @@ ts() { date '+%F %T'; }
 
 # ---- memory guard: per-process footprint ~ vectors + HNSW + NSG + one GT list + results
 fsz() { stat -c %s "$1" 2>/dev/null || echo 0; }
-per=$(( $(fsz "$BASE") + $(fsz "$W"/index/hnsw_M32_efc200.bin) + $(fsz "$W"/index/nsg.nsg) \
+per=$(( $(fsz "$BASE") + $(fsz "${6:-/nonexistent}") + $(fsz "$W"/index/hnsw_M32_efc200.bin) + $(fsz "$W"/index/nsg.nsg) \
         + 2 * $(fsz "$W"/gt/eq.ivecs) + $(fsz "$W"/gt/eq.ivecs) / 2 ))
 mem=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) * 1024 ))   # kB -> bytes in bash (awk prints big numbers as 2.7e+11)
 fit=$(( mem * 9 / 10 / (per > 0 ? per : 1) )); [ $fit -lt 1 ] && fit=1
@@ -67,7 +71,7 @@ run_unit() {
   [ $m = faiss_acorn1 ] && { bin=sj_acorn; cmd=run; }
   echo "$(ts) [$NAME] start $f k=$k $m ef=$ef"
   if FILTERS=$f KS=$k METHODS=$m EFS_K10=$ef EFS_K100=$ef \
-     ./build/$bin $cmd "$W" "$BASE" "$ATTR" "$NAME" "$csv" >> "$log" 2>&1; then
+     ./build/$bin $cmd "$W" "$BASE" "$ATTR" "$NAME" "$csv" ${YARGS[@]+"${YARGS[@]}"} >> "$log" 2>&1; then
     echo "$(ts) [$NAME] done  $f k=$k $m ef=$ef"
   else
     echo "$(ts) [$NAME] FAILED $f k=$k $m ef=$ef (see $log)"; return 1
@@ -75,11 +79,24 @@ run_unit() {
 }
 
 fail=0
-for u in ${todo[@]+"${todo[@]}"}; do
-  while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n || fail=1; done
-  run_unit $u &
-done
-while [ "$(jobs -rp | wc -l)" -gt 0 ]; do wait -n || fail=1; done
+if [ -n "${SHARED_POOL:-}" ]; then
+  # one pool for several experiments.sh: count the user's searches; the lock makes
+  # "count, then start" atomic between them
+  exec 8> "$SHARED_POOL"; pids=()
+  for u in ${todo[@]+"${todo[@]}"}; do
+    flock 8
+    while [ "$(pgrep -u "$(id -u)" -c -x 'sj_run|sj_acorn')" -ge "$JOBS" ]; do sleep 5; done
+    run_unit $u 8>&- & pids+=($!)
+    sleep 1; flock -u 8                     # the new search is visible before the next count
+  done
+  for p in ${pids[@]+"${pids[@]}"}; do wait "$p" || fail=1; done
+else
+  for u in ${todo[@]+"${todo[@]}"}; do
+    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n || fail=1; done
+    run_unit $u &
+  done
+  while [ "$(jobs -rp | wc -l)" -gt 0 ]; do wait -n || fail=1; done
+fi
 
 # ---- one merged CSV: every row on disk of the selected filters and methods
 # (also ef values that are no longer in the grid)

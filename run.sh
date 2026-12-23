@@ -3,17 +3,20 @@
 #   ./run.sh 1      # SIFT1M   (1,000,000 x 128)
 #   ./run.sh 2      # GIST1M   (1,000,000 x 960)
 #   ./run.sh 3      # GloVe1.2M (1,193,514 x 200)
-#   ./run.sh 4      # DEEP1M    (1,000,000 x 96; first 1M of DEEP10M)
+#   ./run.sh 4      # DEEP X ⋈ Y (two 1,000,000 x 96 slices of DEEP10M), uniform labels C = 5, 10, 15
 # Steps: build -> fetch + verify vectors -> ground truth, HNSW + phi-MST, NSG,
 # phi-AMST, Kruskal tree, ACORN-1 index -> the searches (eq; k x method x ef).
+# DEEP is a two-set join (probes X, data Y; trees over X, search graphs over Y). It runs
+# these steps once per label set (C = 5, 10, 15), the label sets in parallel, and its
+# searches share one pool of JOBS processes.
 # Re-running resumes: vectors, prepared data and result rows that exist are kept.
-# Output: results/<dataset>/ (CSV + logs). Intermediate data: work/<dataset>/.
+# Output: results/<dataset>/ (CSV + logs; DEEP: results/deep/C<c>/). Intermediate data: work/<dataset>/.
 # Env: JOBS (4 concurrent search processes; e.g. JOBS=16 ./run.sh 2),
-#      THREADS (nproc, for preparation),
+#      THREADS (nproc, for preparation; split between DEEP's label sets),
 #      DATA_SRC (dir or user@host:/dir that already holds the vectors).
 set -euo pipefail
 cd "$(dirname "$0")"
-[ $# -eq 1 ] || { sed -n '2,5p' "$0"; exit 2; }
+[ $# -eq 1 ] || { sed -n '2,6p' "$0"; exit 2; }
 source scripts/datasets.sh
 ds_select "$1"
 RES=results/$DS; W=work/$DS
@@ -21,17 +24,40 @@ mkdir -p "$RES/logs" "$W"
 exec 9> "$W/.lock"
 flock -n 9 || { echo "a run of $DS is already active in this folder; stop it first (see README: Running)"; exit 1; }
 # searches of an earlier start (or of an older version, which had no lock) would write the same files
-if pgrep -f "build/sj_[a-z]* .*$W " > /dev/null; then echo "processes of an earlier $DS run are still active; stop them first (see README: Running)"; exit 1; fi
+if pgrep -f "build/sj_[a-z]* .*$W[ /]" > /dev/null; then echo "processes of an earlier $DS run are still active; stop them first (see README: Running)"; exit 1; fi
 exec > >(tee -a "$RES/logs/run.log") 2>&1
-echo "==== $(date '+%F %T') dataset $1 = $DS ($DS_N x $DS_D), JOBS=${JOBS:-4}"
+echo "==== $(date '+%F %T') dataset $1 = $DS ($DS_N x $DS_D${DS_YFILE:+, joined with Y $DS_N x $DS_D}), JOBS=${JOBS:-4}"
 [ -f "$RES/env.txt" ] && echo >> "$RES/env.txt"          # one block per start; earlier blocks are kept
 { echo "dataset=$DS n=$DS_N d=$DS_D"; echo "started=$(date '+%F %T')"; echo "commit=$(git rev-parse --short HEAD 2>/dev/null || echo none)";
   echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"; echo "nproc=$(nproc --all)";
   echo "mem_gb=$(awk '/MemTotal/ {printf "%.0f", $2/1048576}' /proc/meminfo)"; echo "jobs=${JOBS:-4}"; } >> "$RES/env.txt"
 make -s || { echo "build failed"; exit 1; }
 scripts/get_data.sh "$DS"
-BASE=data/vectors/$DS_FILE ATTR=data/attr/$DS.ivecs
-scripts/prepare.sh "$DS" "$BASE" "$ATTR" "$W" "$RES/logs"
-scripts/experiments.sh "$DS" "$BASE" "$ATTR" "$W" "$RES"
+BASE=data/vectors/$DS_FILE YBASE=${DS_YFILE:+data/vectors/$DS_YFILE}
+mapfile -t SETS < <(ds_labels)
+NS=${#SETS[@]}
+sub_of() { [ "$2" = . ] && echo "$1" || echo "$1/$2"; }   # DIR SUB -> folder of one label set
+
+# preparation: the label sets in parallel, the threads split between them
+TH=${THREADS:-$(nproc --all)}
+pids=(); fail=0
+yargs() { [ -n "$YBASE" ] && echo "$YBASE $1"; true; }   # YATTR -> the two-set-join arguments
+for s in "${SETS[@]}"; do
+  read -r name attr _ sub yattr _ <<< "$s"
+  mkdir -p "$(sub_of "$RES" "$sub")/logs"
+  THREADS=$(( TH / NS > 1 ? TH / NS : 1 )) scripts/prepare.sh "$name" "$BASE" "$attr" "$(sub_of "$W" "$sub")" "$(sub_of "$RES" "$sub")/logs" $(yargs "${yattr:-}") & pids+=($!)
+done
+for p in "${pids[@]}"; do wait "$p" || fail=1; done
+[ $fail = 0 ] || { echo "preparation FAILED (see the messages above)"; exit 1; }
+
+# searches: several label sets share one pool of JOBS processes
+[ "$NS" -gt 1 ] && export SHARED_POOL=$W/.pool
+pids=()
+for s in "${SETS[@]}"; do
+  read -r name attr _ sub yattr _ <<< "$s"
+  scripts/experiments.sh "$name" "$BASE" "$attr" "$(sub_of "$W" "$sub")" "$(sub_of "$RES" "$sub")" $(yargs "${yattr:-}") & pids+=($!)
+done
+for p in "${pids[@]}"; do wait "$p" || fail=1; done
 echo "finished=$(date '+%F %T')" >> "$RES/env.txt"
-echo "==== $(date '+%F %T') all done: $RES/selfjoin_$DS.csv"
+[ $fail = 0 ] || { echo "==== $(date '+%F %T') some searches failed or are missing; run ./run.sh $1 again to redo only those"; exit 1; }
+echo "==== $(date '+%F %T') all done: $(for s in "${SETS[@]}"; do read -r name _ _ sub _ <<< "$s"; printf '%s ' "$(sub_of "$RES" "$sub")/selfjoin_$name.csv"; done)"

@@ -9,7 +9,9 @@
  *       construction (OMP_NUM_THREADS threads). Labels are not used (gamma = 1).
  *       Only the graph is written (WORK/index/acorn1_M32_Mb64.graph); the
  *       vectors are re-read from BASE.
- *   sj_acorn run WORK BASE.fvecs ATTR.ivecs NAME OUT.csv
+ *   sj_acorn run WORK BASE.fvecs ATTR.ivecs NAME OUT.csv [YBASE YATTR]
+ *       Two-set join: the index (built with `build WORK YBASE`) is over Y = YBASE,
+ *       the probes are X = BASE, results are Y ids, nothing is excluded.
  *       env: FILTERS (eq) KS (10,100) EFS_K10 EFS_K100 EVAL_THREADS (2)
  *            NPROBE (all; pilot: first n probes)
  *
@@ -68,15 +70,17 @@ template <typename T> void rv(FILE* f, std::vector<T>& v) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    if (argc < 4) { fprintf(stderr, "usage: %s build WORK BASE | run WORK BASE ATTR.ivecs NAME OUT.csv\n", argv[0]); return 2; }
+    if (argc < 4) { fprintf(stderr, "usage: %s build WORK BASE | run WORK BASE ATTR.ivecs NAME OUT.csv [YBASE YATTR]\n", argv[0]); return 2; }
     const std::string stage = argv[1], work = argv[2];
     const int M = 32, GAMMA = 1, MBETA = 2 * M;
     const std::string gpath = work + "/index/acorn1_M32_Mb64.graph";
     double t0 = bench::elapsed();
+    const bool self = !(stage == "run" && argc == 9);
+    const char* dfile = self ? argv[3] : argv[7];      // the indexed (data) side
     size_t d, n;
     {
-        FILE* f = fopen(argv[3], "rb"); int32_t dd = 0;
-        if (!f || fread(&dd, 4, 1, f) != 1) { fprintf(stderr, "cannot read %s\n", argv[3]); return 1; }
+        FILE* f = fopen(dfile, "rb"); int32_t dd = 0;
+        if (!f || fread(&dd, 4, 1, f) != 1) { fprintf(stderr, "cannot read %s\n", dfile); return 1; }
         fseeko(f, 0, SEEK_END); d = (size_t)dd; n = (size_t)ftello(f) / (4 * (d + 1)); fclose(f);
     }
     std::vector<int> dummy(n, 1);
@@ -104,17 +108,15 @@ int main(int argc, char** argv) {
                n, d, M, GAMMA, MBETA, omp_get_max_threads(), el, a.max_level, (int)a.entry_point, (double)e0 / n, gpath.c_str());
         return 0;
     }
-    if (stage != "run" || argc < 7) { fprintf(stderr, "bad arguments\n"); return 2; }
+    if (stage != "run" || (argc != 7 && argc != 9)) { fprintf(stderr, "bad arguments\n"); return 2; }
     const std::string name = argv[5], outcsv = argv[6], meth = "faiss_acorn1";
     const auto filters = split(sj::envstr("FILTERS", "eq"));
     const auto ks = sj::envlist("KS", {10, 100});
     const auto efs10 = sj::envlist("EFS_K10", {10, 20, 40, 80, 160});
     const auto efs100 = sj::envlist("EFS_K100", {100, 150, 200, 300, 500});
     const int EVT = (int)sj::envlist("EVAL_THREADS", {2})[0];
-    const size_t NP = std::min(n, (size_t)sj::envlist("NPROBE", {(double)n})[0]);
-
     omp_set_num_threads(1);
-    if (load_storage(argv[3], *flat, d, n) != n) { fprintf(stderr, "short read of %s\n", argv[3]); return 1; }
+    if (load_storage(dfile, *flat, d, n) != n) { fprintf(stderr, "short read of %s\n", dfile); return 1; }
     index.ntotal = (faiss::idx_t)n;
     {
         FILE* f = fopen(gpath.c_str(), "rb"); int32_t h[6];
@@ -123,16 +125,21 @@ int main(int argc, char** argv) {
         faiss::ACORN& a = index.acorn; a.entry_point = h[4]; a.max_level = h[5];
         rv(f, a.levels); rv(f, a.offsets); rv(f, a.neighbors); rv(f, a.nb_per_level); fclose(f);
     }
-    const float* X = flat->get_xb();
-    std::vector<int> lab = bench::read_attributes(argv[4]);
-    if (lab.size() != n) { fprintf(stderr, "attribute count mismatch\n"); return 1; }
-    std::map<int, int> code; for (int v : lab) code.emplace(v, 0);
+    const float* Yd = flat->get_xb();                   // data vectors
+    const float* X = Yd; size_t nx = n;                 // probes; = the data for a self-join
+    if (!self) { size_t dx; X = bench::fvecs_read(argv[3], &dx, &nx); if (dx != d) { fprintf(stderr, "dimension mismatch\n"); return 1; } }
+    const size_t NP = std::min(nx, (size_t)sj::envlist("NPROBE", {(double)nx})[0]);
+    std::vector<int> labx = bench::read_attributes(argv[4]);
+    std::vector<int> lab = self ? labx : bench::read_attributes(argv[8]);   // data-side labels
+    if (labx.size() != nx || lab.size() != n) { fprintf(stderr, "attribute count mismatch\n"); return 1; }
+    std::map<int, int> code; for (int v : lab) code.emplace(v, 0); for (int v : labx) code.emplace(v, 0);
     { int c = 0; for (auto& p : code) p.second = c++; }
     std::vector<int> lc(n); for (size_t i = 0; i < n; i++) lc[i] = code[lab[i]];
+    std::vector<int> lcx(nx); for (size_t i = 0; i < nx; i++) lcx[i] = code[labx[i]];
     hnswlib::L2Space sp(d);
     auto fn = sp.get_dist_func(); void* prm = sp.get_dist_func_param();
-    printf("[%.1f s] %s n=%zu d=%zu labels=%zu  ACORN-1 M=%d gamma=%d M_beta=%d max_level=%d entry=%d\n", bench::elapsed() - t0,
-           name.c_str(), n, d, code.size(), M, GAMMA, MBETA, index.acorn.max_level, (int)index.acorn.entry_point);
+    printf("[%.1f s] %s n=%zu probes=%zu d=%zu labels=%zu  ACORN-1 M=%d gamma=%d M_beta=%d max_level=%d entry=%d\n", bench::elapsed() - t0,
+           name.c_str(), n, nx, d, code.size(), M, GAMMA, MBETA, index.acorn.max_level, (int)index.acorn.entry_point);
 
     std::set<std::string> done;
     {
@@ -159,8 +166,8 @@ int main(int argc, char** argv) {
         std::vector<float> GD = sj::read_vecs<float>(work + "/gt/" + filt + ".fvecs", &gn2, &gk2);
         for (double kd : ks) {
             const size_t k = (size_t)kd;
-            if (gn != n || gn2 != n || gk < k) { fprintf(stderr, "GT shape mismatch\n"); return 1; }
-            std::vector<uint32_t> W(n * k); std::vector<uint32_t> WN(n, 0);
+            if (gn != nx || gn2 != nx || gk < k) { fprintf(stderr, "GT shape mismatch\n"); return 1; }
+            std::vector<uint32_t> W(nx * k); std::vector<uint32_t> WN(nx, 0);
             std::vector<faiss::idx_t> I(k); std::vector<float> D(k);
             for (double efd : (k <= 10 ? efs10 : efs100)) {
                 const size_t ef = std::max((size_t)efd, k);
@@ -169,8 +176,9 @@ int main(int argc, char** argv) {
                 size_t ndis = 0, dropped = 0;
                 double ts = bench::elapsed();
                 for (size_t x = 0; x < NP; x++) {
-                    char* row = rows[lc[x]].data();
-                    const char saved = row[x]; row[x] = 0;            // y != x
+                    char* row = rows[lcx[x]].data();
+                    const char saved = self ? row[x] : 0;
+                    if (self) row[x] = 0;                              // y != x
                     dis->set_query(X + x * d);
                     faiss::maxheap_heapify(k, D.data(), I.data());
                     faiss::ACORNStats st = index.acorn.hybrid_search(*dis, (int)k, I.data(), D.data(), vt, row, nullptr);
@@ -182,7 +190,7 @@ int main(int argc, char** argv) {
                         if (!row[I[i]]) { dropped++; continue; }
                         W[x * k + m++] = (uint32_t)I[i];
                     }
-                    WN[x] = m; row[x] = saved;
+                    WN[x] = m; if (self) row[x] = saved;
                 }
                 const double secs = bench::elapsed() - ts;
                 size_t hits = 0, hits_id = 0, denom = 0;
@@ -194,7 +202,7 @@ int main(int argc, char** argv) {
                     size_t h = 0, hid = 0;
                     for (uint32_t i = 0; i < WN[x]; i++) {
                         const uint32_t y = W[x * k + i];
-                        if (fn(X + x * d, X + (size_t)y * d, prm) <= thr) h++;
+                        if (fn(X + x * d, Yd + (size_t)y * d, prm) <= thr) h++;
                         for (size_t j = 0; j < k; j++) if ((uint32_t)gi[j] == y) { hid++; break; }
                     }
                     hits += std::min(h, kx); hits_id += hid; denom += kx;

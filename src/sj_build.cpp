@@ -42,9 +42,22 @@
  *   not used. A child of y0 runs an independent query.
  *     -> trees/kruskal_nsg.tree
  *
- *   sj_build hnsw BASE WORK ATTR.ivecs
- *   sj_build nsg  BASE WORK ATTR.ivecs
- *   sj_build kruskal BASE WORK ATTR.ivecs
+ * Two-set join (YBASE YATTR given; X = BASE are the probes, Y = YBASE the data).
+ * The trees are over X, the search graphs over Y, y0 is a Y point:
+ *   hnsw     HNSW over Y (hnswlib, single thread, row order) is the search index;
+ *            a second HNSW pass over X only yields X's phi-MST (that graph is
+ *            not kept). y0 = the Y index's entry point; its "results" (y0win)
+ *            = its ANNS on the Y index (descent + beam Y0_EF).
+ *   nsg      phi-AMST on X's exact 100-NN graph (WORK/gtx); y0 = the navigating
+ *            node of the NSG over Y; y0win = its GitHub NSG search on Y (L = Y0_EF).
+ *   kruskal  Kruskal over X's exact 100-NN graph + an edge (x_i, y0) of weight
+ *            d(x_i, y0) for every i, y0 = the Y NSG's navigating node.
+ *   Forced children: the Y0_FORCE nodes with the highest selectivity among
+ *   y0's exact Y0_K nearest X points; selectivity counts Y's labels.
+ *
+ *   sj_build hnsw BASE WORK ATTR.ivecs [YBASE YATTR]
+ *   sj_build nsg  BASE WORK ATTR.ivecs [YBASE YATTR]
+ *   sj_build kruskal BASE WORK ATTR.ivecs [YBASE YATTR]
  *   env: M (32) EFC (200) Y0_EF (200) Y0_K (100) Y0_FORCE (10) PHI (#labels)
  */
 #include <sys/stat.h>
@@ -117,7 +130,8 @@ std::vector<int> forced_children(const std::vector<uint32_t>& y0win, const std::
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    if (argc < 5) { fprintf(stderr, "usage: %s hnsw|nsg|kruskal BASE WORK ATTR.ivecs\n", argv[0]); return 2; }
+    if (argc != 5 && argc != 7) { fprintf(stderr, "usage: %s hnsw|nsg|kruskal BASE WORK ATTR.ivecs [YBASE YATTR]\n", argv[0]); return 2; }
+    const bool self = argc == 5;
     const std::string stage = argv[1], work = argv[3];
     const size_t M = (size_t)sj::envlist("M", {32})[0];
     const size_t EFC = (size_t)sj::envlist("EFC", {200})[0];
@@ -129,34 +143,66 @@ int main(int argc, char** argv) {
     float* X = bench::fvecs_read(argv[2], &d, &n);
     std::vector<int> lab = bench::read_attributes(argv[4]);
     if (lab.size() != n) { fprintf(stderr, "attribute count mismatch\n"); return 1; }
-    std::map<int, size_t> cnt;
-    for (int a : lab) cnt[a]++;
-    const size_t PHI = (size_t)sj::envlist("PHI", {(double)cnt.size()})[0];
-    printf("[%.1f s] base %zu x %zu, %zu distinct labels -> phi = %zu\n", bench::elapsed() - t0, n, d, cnt.size(), PHI);
+    size_t ny = n, dy = d; float* Y = X; std::vector<int> laby;   // data side; = X for a self-join
+    if (!self) {
+        Y = bench::fvecs_read(argv[5], &dy, &ny);
+        laby = bench::read_attributes(argv[6]);
+        if (dy != d || laby.size() != ny) { fprintf(stderr, "%s / %s: dimension or attribute count mismatch\n", argv[5], argv[6]); return 1; }
+    }
+    std::map<int, size_t> cntx, cnt;                  // cnt: data-side label counts (selectivity)
+    for (int a : lab) cntx[a]++;
+    if (self) cnt = cntx; else for (int a : laby) cnt[a]++;
+    for (const auto& kv : cntx) if (!cnt.count(kv.first)) cnt[kv.first] = 0;
+    const size_t PHI = (size_t)sj::envlist("PHI", {(double)cntx.size()})[0];
+    printf("[%.1f s] %s: X %zu x %zu, %zu distinct labels -> phi = %zu%s\n", bench::elapsed() - t0,
+           self ? "self-join" : "two-set join", n, d, cntx.size(), PHI,
+           self ? "" : ("; Y " + std::to_string(ny) + " rows").c_str());
     const std::vector<std::string> filters = {"eq", "neq"};
     mkdir((work + "/trees").c_str(), 0755);
     mkdir((work + "/index").c_str(), 0755);
     hnswlib::L2Space sp(d);
     auto fn = sp.get_dist_func(); void* prm = sp.get_dist_func_param();
     char hpath[512]; snprintf(hpath, sizeof(hpath), "%s/index/hnsw_M%zu_efc%zu.bin", work.c_str(), M, EFC);
+    // two-set join: y0's exact Y0_K nearest X points (by distance, then id)
+    auto nearest_x = [&](const float* q) {
+        std::vector<std::pair<float, uint32_t>> v(n);
+        for (size_t i = 0; i < n; i++) v[i] = {fn(q, X + i * d, prm), (uint32_t)i};
+        const size_t m = std::min(Y0_K, n);
+        std::partial_sort(v.begin(), v.begin() + m, v.end());
+        std::vector<uint32_t> r; for (size_t i = 0; i < m; i++) r.push_back(v[i].second);
+        return r;
+    };
+    const std::string kdir = self ? "/gt/" : "/gtx/";   // X's own exact 100-NN graph
 
     if (stage == "hnsw") {
         std::vector<std::vector<int>> parents; std::vector<mstc::MstStats> st;
-        printf("[%.1f s] building HNSW M=%zu efC=%zu over %zu points + phi-MST (phi = %zu), single thread\n",
-               bench::elapsed() - t0, M, EFC, n, PHI);
+        std::unique_ptr<bench::HnswIndex> hy;          // two-set join: the search index over Y
+        if (!self) {
+            printf("[%.1f s] building HNSW M=%zu efC=%zu over Y (%zu points), single thread\n", bench::elapsed() - t0, M, EFC, ny);
+            double tb = bench::elapsed();
+            hy = bench::build_index(Y, ny, d, M, EFC);
+            for (size_t i = 0; i < ny; i++)
+                if (hy->index.getExternalLabel((tableint)i) != i) { fprintf(stderr, "internal id != row\n"); return 1; }
+            hy->index.saveIndex(hpath);
+            printf("[%.1f s] HNSW over Y built in %.1f s -> %s  maxlevel=%d ep=%u\n", bench::elapsed() - t0,
+                   bench::elapsed() - tb, hpath, hy->index.maxlevel_, hy->index.enterpoint_node_);
+        }
+        printf("[%.1f s] building HNSW M=%zu efC=%zu over %s%zu points + phi-MST (phi = %zu), single thread\n",
+               bench::elapsed() - t0, M, EFC, self ? "" : "X (for its phi-MST only) ", n, PHI);
         auto h = mstc::build_index_with_msts(X, n, d, {lab}, {PHI}, M, EFC, &parents, &st);
-        auto& index = h->index;
         for (size_t i = 0; i < n; i++)
-            if (index.getExternalLabel((tableint)i) != i) { fprintf(stderr, "internal id != row\n"); return 1; }
-        index.saveIndex(hpath);
-        printf("[%.1f s] HNSW built in %.1f s (incl. phi-MST candidate searches %.1f s) -> %s  maxlevel=%d ep=%u\n",
-               bench::elapsed() - t0, st[0].build_s, st[0].mst_s, hpath, index.maxlevel_, index.enterpoint_node_);
+            if (h->index.getExternalLabel((tableint)i) != i) { fprintf(stderr, "internal id != row\n"); return 1; }
+        if (self) h->index.saveIndex(hpath);
+        printf("[%.1f s] HNSW built in %.1f s (incl. phi-MST candidate searches %.1f s)%s  maxlevel=%d ep=%u\n",
+               bench::elapsed() - t0, st[0].build_s, st[0].mst_s, self ? (" -> " + std::string(hpath)).c_str() : " (not kept)",
+               h->index.maxlevel_, h->index.enterpoint_node_);
+        auto& index = self ? h->index : hy->index;     // the search index
         const mstc::MstStats& s = st[0];
         printf("PHIMST,phi=%zu,same_label_parent=%zu,fallback_nearest=%zu,no_candidate=%zu,same_frac=%.4f\n",
                PHI, s.same_label, s.fallback, s.roots, s.same_label_frac());
-        // y0 ANNS on X
+        // y0 = the search index's entry point; its ANNS on that index
         const int y0 = (int)index.enterpoint_node_;
-        const float* qy = X + (size_t)y0 * d;
+        const float* qy = Y + (size_t)y0 * d;
         tableint ep = hybrid::greedyDescend(index, qy);
         auto top = hybrid::searchBaseLayer(index, qy, Y0_EF, keep_all, std::vector<tableint>{ep}, hybrid::SearchMode::BEAM);
         std::vector<std::pair<float, tableint>> cand;
@@ -164,8 +210,9 @@ int main(int argc, char** argv) {
         std::sort(cand.begin(), cand.end());
         std::vector<uint32_t> y0win;
         for (size_t i = 0; i < cand.size() && i < Y0_K; i++) y0win.push_back(cand[i].second);
+        const std::vector<uint32_t> y0nx = self ? y0win : nearest_x(qy);   // tree candidates (X ids)
         for (const std::string& filt : filters) {
-            std::vector<int> forced = forced_children(y0win, lab, cnt, n, filt, Y0_FORCE, "phimst_hnsw");
+            std::vector<int> forced = forced_children(y0nx, lab, cnt, ny, filt, Y0_FORCE, "phimst_hnsw");
             std::vector<sj::Edge> E; E.reserve(n);
             for (size_t i = 0; i < n; i++) {
                 int p = parents[0][i];
@@ -178,18 +225,19 @@ int main(int argc, char** argv) {
         }
     } else if (stage == "nsg") {
         size_t kn, kk, kn2, kk2;
-        std::vector<int> KI = sj::read_vecs<int>(work + "/gt/knn100.ivecs", &kn, &kk);
-        std::vector<float> KD = sj::read_vecs<float>(work + "/gt/knn100.fvecs", &kn2, &kk2);
+        std::vector<int> KI = sj::read_vecs<int>(work + kdir + "knn100.ivecs", &kn, &kk);
+        std::vector<float> KD = sj::read_vecs<float>(work + kdir + "knn100.fvecs", &kn2, &kk2);
         if (kn != n || kn2 != n || kk != kk2) { fprintf(stderr, "knn graph shape mismatch\n"); return 1; }
-        sj::NSG g = sj::load_nsg(work + "/index/nsg.nsg", n);
+        sj::NSG g = sj::load_nsg(work + "/index/nsg.nsg", ny);
         printf("[%.1f s] kNN graph %zu x %zu, NSG width=%u ep=%u edges=%zu\n", bench::elapsed() - t0, n, kk, g.width, g.ep, g.nbr.size());
-        sj::Visited vis(n); std::mt19937 rng(20261217);
-        sj::NsgCtx c{X, d, fn, prm, &g, &vis, &rng};
+        sj::Visited vis(ny); std::mt19937 rng(20261217);
+        sj::NsgCtx c{Y, d, fn, prm, &g, &vis, &rng};
         const int y0 = (int)g.ep;
         vis.next(); std::vector<uint32_t> init; sj::nsg_fresh_init(c, Y0_EF, init);
-        auto pool = sj::nsg_pool(c, X + (size_t)y0 * d, Y0_EF, init);
+        auto pool = sj::nsg_pool(c, Y + (size_t)y0 * d, Y0_EF, init);
         std::vector<uint32_t> y0win;
         for (size_t i = 0; i < pool.size() && i < Y0_K; i++) y0win.push_back(pool[i].id);
+        const std::vector<uint32_t> y0nx = self ? y0win : nearest_x(Y + (size_t)y0 * d);
         // phi-AMST edge set (filter-independent)
         std::vector<sj::Edge> E0; E0.reserve(n * kk / 2);
         size_t filtered_nodes = 0;
@@ -207,7 +255,7 @@ int main(int argc, char** argv) {
         printf("PHIAMST,phi=%zu,nodes_filtered=%zu (%.4f),edges_kept=%zu of %zu\n", PHI, filtered_nodes,
                (double)filtered_nodes / n, E0.size(), n * kk);
         for (const std::string& filt : filters) {
-            std::vector<int> forced = forced_children(y0win, lab, cnt, n, filt, Y0_FORCE, "phiamst_nsg");
+            std::vector<int> forced = forced_children(y0nx, lab, cnt, ny, filt, Y0_FORCE, "phiamst_nsg");
             std::vector<sj::Edge> E = E0;
             sj::KruskalStats ks;
             sj::Tree t = sj::kruskal_tree(E, n, y0, y0win, &ks, &forced);
@@ -215,13 +263,13 @@ int main(int argc, char** argv) {
             print_tree("phiamst_nsg", filt, t, ks, describe(t, lab, X, d, fn, prm));
         }
     } else if (stage == "kruskal") {
-        sj::NSG g = sj::load_nsg(work + "/index/nsg.nsg", n);
+        sj::NSG g = sj::load_nsg(work + "/index/nsg.nsg", ny);
         const int y0 = (int)g.ep;
         std::vector<sj::Edge> E;
         {
             size_t kn, kk, kn2, kk2;
-            std::vector<int> KI = sj::read_vecs<int>(work + "/gt/knn100.ivecs", &kn, &kk);
-            std::vector<float> KD = sj::read_vecs<float>(work + "/gt/knn100.fvecs", &kn2, &kk2);
+            std::vector<int> KI = sj::read_vecs<int>(work + kdir + "knn100.ivecs", &kn, &kk);
+            std::vector<float> KD = sj::read_vecs<float>(work + kdir + "knn100.fvecs", &kn2, &kk2);
             if (kn != n || kn2 != n || kk != kk2) { fprintf(stderr, "knn graph shape mismatch\n"); return 1; }
             E.reserve(n * kk + n);
             for (size_t v = 0; v < n; v++)
@@ -230,7 +278,7 @@ int main(int argc, char** argv) {
                     if (u >= 0) E.push_back({KD[v * kk + r], (int)v, u});
                 }
         }
-        const float* yv = X + (size_t)y0 * d;
+        const float* yv = Y + (size_t)y0 * d;
         for (size_t i = 0; i < n; i++) E.push_back({fn(X + i * d, yv, prm), (int)i, (int)n});
         sj::KruskalStats ks;
         sj::Tree t = sj::kruskal_tree(E, n, y0, {}, &ks);

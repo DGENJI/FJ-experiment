@@ -1,20 +1,25 @@
-# Filtered self-join experiments (VecBench label datasets)
+# Filtered join experiments (VecBench label datasets; DEEP X ⋈ Y)
 
-Each dataset X is joined with itself (Y = X). For every x, the task is to find the k nearest
-y ≠ x whose label passes the filter. The labels are VecBench's `equal` attribute, 500 values
-drawn from Zipf(s = 1.2), so the selectivity varies from probe to probe.
+Datasets 1–3 are self-joins: X is joined with itself (Y = X). For every x, the task is to find
+the k nearest y ≠ x whose label passes the filter. The labels are VecBench's `equal` attribute,
+500 values drawn from Zipf(s = 1.2), so the selectivity varies from probe to probe.
+
+Dataset 4 (DEEP) is a join of two different sets: X and Y are two disjoint 1M slices of
+DEEP10M, each with its own uniform labels (C = 5, 10, 15). For every x in X, the task is to find
+the k nearest y in Y with label(y) = label(x).
 
 ```bash
 ./run.sh 1      # SIFT1M     1,000,000 x 128
 ./run.sh 2      # GIST1M     1,000,000 x 960
 ./run.sh 3      # GloVe1.2M  1,193,514 x 200
-./run.sh 4      # DEEP1M     1,000,000 x 96 (first 1M rows of DEEP10M)
+./run.sh 4      # DEEP       X ⋈ Y, 1,000,000 x 96 each (rows 0–1M and 1M–2M of DEEP10M), C = 5, 10, 15
 ```
 
 One command per dataset does everything: build, fetch and verify the vectors, prepare,
 run all searches. Re-running the same command resumes where it stopped: vectors, prepared data
 and result rows that already exist are kept (see *Updating*). Results go to
-`results/<dataset>/`; intermediate data goes to `work/<dataset>/`.
+`results/<dataset>/`; intermediate data goes to `work/<dataset>/`. DEEP is three complete
+experiments, one per label set: `results/deep/C5/`, `C10/`, `C15/` (and `work/deep/C<c>/`).
 
 ## Requirements
 
@@ -36,15 +41,30 @@ checks their md5 against the exact files these experiments were designed on:
 | 1 | SIFT | `ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz` | `469e2c5345fa5c655db16305970e0b42` |
 | 2 | GIST | `ftp://ftp.irisa.fr/local/texmex/corpus/gist.tar.gz` | `b77185fcf47fde607da6343d435165d8` |
 | 3 | GloVe | `http://downloads.cs.stanford.edu/nlp/data/glove.twitter.27B.zip`, 200-d file → fvecs (zip md5 `2d4ef08e896a46cd1bacedd0be5d0e75`) | `7cca61133aad78c43aa92d9990c16c72` |
-| 4 | DEEP1M | first 1,000,000 rows of `https://storage.yandexcloud.net/yandex-research/ann-datasets/DEEP/base.10M.fbin` (HTTP range request, 384 MB; md5 of that part `2121c8770e0014a303aa4db76df461de`) → fvecs | `c92533883bdb0a52b54272b23806bae5` |
+| 4 | DEEP | first 2,000,000 rows of `https://storage.yandexcloud.net/yandex-research/ann-datasets/DEEP/base.10M.fbin` (HTTP range request, 768 MB; md5 of that part `de06aa0e8506d696b07eb6d5fa943e0d`), split into X = rows 0–999,999 and Y = rows 1,000,000–1,999,999 → two fvecs | X `c92533883bdb0a52b54272b23806bae5`, Y `d142e551372088030eec0c4611273e1b` |
 
 If a server already has the file, set `DATA_SRC=/dir` (or `user@host:/dir`) and it is copied
 instead of downloaded. The attributes are in the repository, in `data/attr/<dataset>.ivecs`
 (int32 count, then one int32 label per row). They are VecBench's own columns, unchanged:
 SIFT and GIST share the same column, and all 500 labels occur in each dataset.
-VecBench has no DEEP dataset; DEEP1M (also 1,000,000 rows) uses that same SIFT/GIST column.
-VecBench draws the labels at random (Zipf), independently of the vectors, so any 1M-row
-dataset can take this column, and DEEP1M has exactly the label distribution of SIFT and GIST.
+DEEP instead has uniform labels, as in the SIFT1M / GloVe1.2M study, drawn separately for X
+and Y: for C = 5, 10, 15, every row gets a label drawn uniformly from 1..C
+(`scripts/gen_labels.py`, numpy `default_rng(SEED_BASE + C)`, X: SEED_BASE = 20261217,
+Y: 20262217), so the eq selectivity is about 1/C for every probe. The files are
+`data/attr/deep_x_C<c>.ivecs` and `deep_y_C<c>.ivecs`; their md5 values are in
+`scripts/datasets.sh`. Every step that uses labels runs per label set; DEEP's φ is C.
+
+**DEEP as a two-set join.** X holds the probes and Y the data. The search structures are built
+over Y: HNSW, NSG (from Y's exact 100-NN graph) and the ACORN-1 index. The join trees are built
+over X:
+
+- φ-MST: a separate HNSW insertion pass over X. Only its φ-MST is kept, not the graph.
+- φ-AMST and SimJoin's Kruskal tree: X's exact 100-NN graph.
+
+y0 is a Y point: the entry point of the Y HNSW, or the navigating node of the Y NSG. Its
+"results", which y0's children start from, are its ANNS on that Y graph. Its forced children
+are chosen among its exact 100 nearest X points, with selectivity counted on Y's labels. The
+ground truth is X → Y, and no pair is excluded, since X and Y are disjoint.
 
 ## Experiment setting
 
@@ -58,7 +78,7 @@ y0 rule described below differ.
 | ef / L | k = 10: 10, 20, 40, 80, 160; k = 100: 100, 150, 200, 300, 500 |
 | post-filtering (1, 2, 3) | also ef = 320, 640 (k = 10) and 1000, 2000 (k = 100): its recall is about ef × selectivity / k |
 | VBASE | default term_cond = 50 at every ef for k = 10, and ef = 100 and 150 for k = 100 (larger ones take most of the run); plus its minimum-latency setting, term_cond = 1 at ef = k |
-| φ | the number of labels: 500 |
+| φ | the number of labels: 500 (DEEP: C) |
 | HNSW | M = 32, efC = 200, built single-threaded in row order |
 | NSG | GitHub ZJULearning/nsg, unmodified, L = 40, R = 50, C = 500, built from the exact 100-NN graph |
 | ACORN-1 | faiss `IndexACORNFlat` from github.com/guestrin-lab/ACORN, unmodified, M = 32, γ = 1, M_β = 64 |
@@ -122,7 +142,7 @@ filter and d(x, y) ≤ the exact k-th distance. `recall_id` is the plain id over
 ## Output
 
 ```
-results/<dataset>/
+results/<dataset>/            DEEP: results/deep/C<c>/ per label set (dataset name deep_C<c>)
   selfjoin_<dataset>.csv     all rows (merged when the run finishes)
   raw/<filter>_k<k>_<method>_ef<ef>.csv   one file per unit
   logs/run.log               overall progress
@@ -157,6 +177,10 @@ included, because every run starts from empty results. Each unit runs as its own
 single-threaded process, roughly most expensive first. `JOBS` is capped at the number of cores
 and so that the processes fit in 90% of RAM; the effective value is printed and written to
 `env.txt` (one block per start).
+
+DEEP (`./run.sh 4`) runs its three label sets at the same time; their 3 × 81 units share one
+pool of `JOBS` processes. That pool counts all of your `sj_run` / `sj_acorn` processes on the
+machine, so searches of another dataset running there take slots from it too.
 
 To survive a closed terminal, start it detached: `nohup ./run.sh 1 > /dev/null 2>&1 &`, or use `tmux`.
 
@@ -226,11 +250,12 @@ To restart a dataset from scratch, delete `work/<dataset>` and `results/<dataset
 ## Layout
 
 ```
-run.sh                  ./run.sh 1|2|3|4
+run.sh                  ./run.sh 1|2|3|4  (4: DEEP X ⋈ Y)
 scripts/datasets.sh     dataset table (files, sizes, md5)
 scripts/get_data.sh     download + md5 check
 scripts/glove_to_fvecs.py
 scripts/fbin_to_fvecs.py  DEEP: first N rows of an .fbin file -> fvecs (standard library only)
+scripts/gen_labels.py   DEEP uniform labels for X and Y (already in data/attr; kept for reference)
 scripts/prepare.sh      ground truth, HNSW + φ-MST, NSG, φ-AMST (+ y0), Kruskal tree, ACORN-1 index
 scripts/experiments.sh  the search grid: 81 independent units, JOBS processes at a time
 src/sj_common.h         tree format, Kruskal (with forced y0 children), NSG loader + search port, NSG two-hop
@@ -242,5 +267,5 @@ third_party/hnswlib     hnswlib (Apache-2.0), unmodified
 third_party/demos       ACORN-repo demo headers: ACORN-1/two-hop search, φ-MST construction, VBASE port
 third_party/faiss       the 15 faiss sources ACORN-1 needs, from guestrin-lab/ACORN (MIT), unmodified
 third_party/nsg         GitHub ZJULearning/nsg (MIT), unmodified; boost stand-in in third_party/compat
-data/attr               VecBench label columns (deep.ivecs = the SIFT/GIST column)
+data/attr               VecBench label columns; deep_{x,y}_C<c>.ivecs: DEEP uniform labels
 ```
