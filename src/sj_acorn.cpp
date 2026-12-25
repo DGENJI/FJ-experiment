@@ -22,6 +22,12 @@
  * precomputed filter row of x's label, with entry x cleared (y != x), instead of
  * a materialised n x N filter map. Single-threaded, timed over all probes.
  *
+ * Numeric attributes (ATTR / YATTR ending in .f32; filters lt: a(x) < a(y), gt:
+ * a(x) > a(y)): the probes run in increasing a(x), and ONE filter row is updated
+ * incrementally inside the timed loop (lt: clear the y with a(y) <= a(x); gt: set
+ * the y with a(y) < a(x)), n updates over the whole join. ACORN has no state
+ * across queries, so the probe order does not change its results.
+ *
  * Distances = ACORN's own counter (stats.n3) + 1 for the entry point. ACORN puts
  * the level-0 start node into the results unconditionally; a returned id that
  * fails the filter is dropped before evaluation and counted in `violations`.
@@ -129,17 +135,22 @@ int main(int argc, char** argv) {
     const float* X = Yd; size_t nx = n;                 // probes; = the data for a self-join
     if (!self) { size_t dx; X = bench::fvecs_read(argv[3], &dx, &nx); if (dx != d) { fprintf(stderr, "dimension mismatch\n"); return 1; } }
     const size_t NP = std::min(nx, (size_t)sj::envlist("NPROBE", {(double)nx})[0]);
-    std::vector<int> labx = bench::read_attributes(argv[4]);
-    std::vector<int> lab = self ? labx : bench::read_attributes(argv[8]);   // data-side labels
-    if (labx.size() != nx || lab.size() != n) { fprintf(stderr, "attribute count mismatch\n"); return 1; }
+    const sj::Attr ax = sj::read_attr(argv[4]);
+    const sj::Attr ad = self ? ax : sj::read_attr(argv[8]);               // data side
+    if (ax.size() != nx || ad.size() != n || ax.num != ad.num) { fprintf(stderr, "attribute count/kind mismatch\n"); return 1; }
+    const bool num = ax.num;
+    const std::vector<int>& labx = ax.lab;
+    const std::vector<int>& lab = ad.lab;                                    // data-side labels
+    const std::vector<float>& valx = ax.val;
+    const std::vector<float>& val = ad.val;                                  // data-side values
     std::map<int, int> code; for (int v : lab) code.emplace(v, 0); for (int v : labx) code.emplace(v, 0);
     { int c = 0; for (auto& p : code) p.second = c++; }
-    std::vector<int> lc(n); for (size_t i = 0; i < n; i++) lc[i] = code[lab[i]];
-    std::vector<int> lcx(nx); for (size_t i = 0; i < nx; i++) lcx[i] = code[labx[i]];
+    std::vector<int> lc(lab.size()); for (size_t i = 0; i < lab.size(); i++) lc[i] = code[lab[i]];        // empty if numeric
+    std::vector<int> lcx(labx.size()); for (size_t i = 0; i < labx.size(); i++) lcx[i] = code[labx[i]];
     hnswlib::L2Space sp(d);
     auto fn = sp.get_dist_func(); void* prm = sp.get_dist_func_param();
-    printf("[%.1f s] %s n=%zu probes=%zu d=%zu labels=%zu  ACORN-1 M=%d gamma=%d M_beta=%d max_level=%d entry=%d\n", bench::elapsed() - t0,
-           name.c_str(), n, nx, d, code.size(), M, GAMMA, MBETA, index.acorn.max_level, (int)index.acorn.entry_point);
+    printf("[%.1f s] %s n=%zu probes=%zu d=%zu labels=%zu%s  ACORN-1 M=%d gamma=%d M_beta=%d max_level=%d entry=%d\n", bench::elapsed() - t0,
+           name.c_str(), n, nx, d, code.size(), num ? " (numeric attribute)" : "", M, GAMMA, MBETA, index.acorn.max_level, (int)index.acorn.entry_point);
 
     std::set<std::string> done;
     {
@@ -158,9 +169,20 @@ int main(int argc, char** argv) {
     faiss::VisitedTable vt((int)n);
     std::unique_ptr<faiss::DistanceComputer> dis(flat->get_distance_computer());
     for (const std::string& filt : filters) {
-        const bool eq = filt == "eq";
+        if (!sj::filter_ok(ax, filt)) { fprintf(stderr, "filter %s does not apply to these attributes\n", filt.c_str()); return 2; }
+        const bool eq = filt == "eq", lt = filt == "lt";
         std::vector<std::vector<char>> rows(code.size(), std::vector<char>(n, eq ? 0 : 1));   // one filter row per label
-        for (size_t y = 0; y < n; y++) rows[lc[y]][y] = eq ? 1 : 0;
+        for (size_t y = 0; y < lc.size(); y++) rows[lc[y]][y] = eq ? 1 : 0;
+        // numeric: probes in increasing a(x) (ties by id), data ids in increasing a(y)
+        std::vector<uint32_t> pord, ysort; std::vector<char> nrow;
+        if (num) {
+            pord.resize(std::min(nx, (size_t)sj::envlist("NPROBE", {(double)nx})[0]));
+            std::iota(pord.begin(), pord.end(), 0);
+            std::stable_sort(pord.begin(), pord.end(), [&](uint32_t a, uint32_t b) { return valx[a] < valx[b]; });
+            ysort.resize(n); std::iota(ysort.begin(), ysort.end(), 0);
+            std::stable_sort(ysort.begin(), ysort.end(), [&](uint32_t a, uint32_t b) { return val[a] < val[b]; });
+            nrow.resize(n);
+        }
         size_t gn, gk, gn2, gk2;
         std::vector<int> GI = sj::read_vecs<int>(work + "/gt/" + filt + ".ivecs", &gn, &gk);
         std::vector<float> GD = sj::read_vecs<float>(work + "/gt/" + filt + ".fvecs", &gn2, &gk2);
@@ -173,10 +195,18 @@ int main(int argc, char** argv) {
                 const size_t ef = std::max((size_t)efd, k);
                 if (done.count(filt + "," + std::to_string(k) + "," + meth + "," + std::to_string(ef))) continue;
                 index.acorn.efSearch = (int)ef;
-                size_t ndis = 0, dropped = 0;
+                size_t ndis = 0, dropped = 0, yp = 0;
+                if (num) std::fill(nrow.begin(), nrow.end(), lt ? 1 : 0);
                 double ts = bench::elapsed();
-                for (size_t x = 0; x < NP; x++) {
-                    char* row = rows[lcx[x]].data();
+                for (size_t oi = 0; oi < NP; oi++) {
+                    const size_t x = num ? pord[oi] : oi;
+                    char* row;
+                    if (num) {
+                        const float a = valx[x];
+                        if (lt) while (yp < n && val[ysort[yp]] <= a) nrow[ysort[yp++]] = 0;   // keep a(y) > a(x)
+                        else    while (yp < n && val[ysort[yp]] < a) nrow[ysort[yp++]] = 1;    // keep a(y) < a(x)
+                        row = nrow.data();
+                    } else row = rows[lcx[x]].data();
                     const char saved = self ? row[x] : 0;
                     if (self) row[x] = 0;                              // y != x
                     dis->set_query(X + x * d);

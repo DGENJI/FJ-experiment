@@ -46,6 +46,43 @@ inline std::string envstr(const char* k, const char* def) {
     const char* e = getenv(k); return (e && *e) ? std::string(e) : std::string(def);
 }
 
+// ---------------------------------------------------------------- attributes
+// Labels: int32 count, then one int32 label per row (data/attr/*.ivecs).
+// Numeric values: a file ending in ".f32" -- int32 count, then one float32 per row.
+// Filters: labels  eq  label(y) == label(x)    neq  label(y) != label(x)
+//          numeric lt  a(x) < a(y)             gt   a(x) > a(y)
+// (x = the probe, y = the data point.)
+struct Attr {
+    bool num = false;
+    std::vector<int> lab;      // labels (num == false)
+    std::vector<float> val;    // values (num == true)
+    size_t size() const { return num ? val.size() : lab.size(); }
+};
+inline bool numeric_attr_file(const std::string& p) {
+    return p.size() > 4 && p.compare(p.size() - 4, 4, ".f32") == 0;
+}
+inline Attr read_attr(const char* path) {
+    Attr a; a.num = numeric_attr_file(path);
+    if (!a.num) { a.lab = bench::read_attributes(path); return a; }
+    FILE* f = fopen(path, "rb");
+    if (!f) { perror(path); exit(1); }
+    int32_t n = 0;
+    if (fread(&n, 4, 1, f) != 1 || n <= 0) { fprintf(stderr, "bad attribute file %s\n", path); exit(1); }
+    a.val.resize((size_t)n);
+    if (fread(a.val.data(), 4, (size_t)n, f) != (size_t)n) { fprintf(stderr, "short attribute file %s\n", path); exit(1); }
+    fclose(f);
+    return a;
+}
+inline bool filter_ok(const Attr& a, const std::string& f) {
+    return a.num ? (f == "lt" || f == "gt") : (f == "eq" || f == "neq");
+}
+// numeric filter predicate: lt keeps a(y) > a(x), gt keeps a(y) < a(x)
+// (x = UINT32_MAX in a two-set join: nothing excluded)
+struct KeepNum {
+    const float* a; float ax; uint32_t x; bool lt;
+    inline bool operator()(unsigned int y) const { return (lt ? a[y] > ax : a[y] < ax) && y != x; }
+};
+
 // row-major n x k matrix as .ivecs / .fvecs (each row: int32 k, then k values)
 template <typename T>
 inline void write_vecs(const std::string& path, const T* a, size_t n, size_t k) {

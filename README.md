@@ -1,4 +1,4 @@
-# Filtered join experiments (VecBench label datasets; DEEP X ⋈ Y)
+# Filtered join experiments (VecBench label datasets; DEEP X ⋈ Y; YFCC X ⋈ Y with a numeric attribute)
 
 Datasets 1–3 are self-joins: X is joined with itself (Y = X). For every x, the task is to find
 the k nearest y ≠ x whose label passes the filter. The labels are VecBench's `equal` attribute,
@@ -13,7 +13,12 @@ the k nearest y in Y with label(y) = label(x).
 ./run.sh 2      # GIST1M     1,000,000 x 960
 ./run.sh 3      # GloVe1.2M  1,193,514 x 200
 ./run.sh 4      # DEEP       X ⋈ Y, 1,000,000 x 96 each (rows 0–1M and 1M–2M of DEEP10M), C = 5, 10, 15
+./run.sh 5      # YFCC       X ⋈ Y, 1,000,000 x 192 each (rows 0–1M and 1M–2M of YFCC-10M), numeric attribute, a(x) < a(y)
+./run.sh 6      # YFCC       the same, a(x) > a(y)
 ```
+
+Datasets 5 and 6 (YFCC) join two different sets with a **numeric** attribute instead of a label;
+see *YFCC: numeric attribute* below.
 
 One command per dataset does everything: build, fetch and verify the vectors, prepare,
 run all searches. Re-running the same command resumes where it stopped: vectors, prepared data
@@ -41,6 +46,7 @@ checks their md5 against the exact files these experiments were designed on:
 | 1 | SIFT | `ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz` | `469e2c5345fa5c655db16305970e0b42` |
 | 2 | GIST | `ftp://ftp.irisa.fr/local/texmex/corpus/gist.tar.gz` | `b77185fcf47fde607da6343d435165d8` |
 | 3 | GloVe | `http://downloads.cs.stanford.edu/nlp/data/glove.twitter.27B.zip`, 200-d file → fvecs (zip md5 `2d4ef08e896a46cd1bacedd0be5d0e75`) | `7cca61133aad78c43aa92d9990c16c72` |
+| 5, 6 | YFCC | first 2,000,000 rows of Big-ANN `https://dl.fbaipublicfiles.com/billion-scale-ann-benchmarks/yfcc100M/base.10M.u8bin` (192-d uint8 CLIP; HTTP range request, 384 MB; md5 of that part `e2cc256c03563b769ea4d712f41864ad`), split into X and Y like DEEP → two float32 fvecs | X `88dba620d0da7926b00bb9d52c225da4`, Y `80036c5b694ebab33f43e352b97ed668` |
 | 4 | DEEP | first 2,000,000 rows of `https://storage.yandexcloud.net/yandex-research/ann-datasets/DEEP/base.10M.fbin` (HTTP range request, 768 MB; md5 of that part `de06aa0e8506d696b07eb6d5fa943e0d`), split into X = rows 0–999,999 and Y = rows 1,000,000–1,999,999 → two fvecs | X `c92533883bdb0a52b54272b23806bae5`, Y `d142e551372088030eec0c4611273e1b` |
 
 If a server already has the file, set `DATA_SRC=/dir` (or `user@host:/dir`) and it is copied
@@ -66,6 +72,31 @@ y0 is a Y point: the entry point of the Y HNSW, or the navigating node of the Y 
 are chosen among its exact 100 nearest X points, with selectivity counted on Y's labels. The
 ground truth is X → Y, and no pair is excluded, since X and Y are disjoint.
 
+**YFCC: numeric attribute (datasets 5, 6).** X and Y are rows 0–999,999 and 1,000,000–1,999,999
+of YFCC-10M. Every row has one float value a: VecBench's `range` column (LogNormal(0, 1), from
+0.005 to 291, median 1), rows 0–1M for X and 1M–2M for Y (`data/attr/yfcc_{x,y}_range.f32`:
+int32 count, then one float32 per row). The join condition is a(x) < a(y) for dataset 5 (filter
+`lt`) and a(x) > a(y) for dataset 6 (filter `gt`); the average selectivity is 50% for both, and a
+probe's selectivity is the fraction of Y above (below) its own value, anywhere from 0 to 1.
+
+Two values are **similar** if |a − b| < c. Similarity takes the place of "same label" wherever
+the method uses labels, and everything else is as for DEEP:
+
+- φ-MST: among the first φ candidates, the nearest one with a similar value, else the nearest
+  candidate;
+- φ-AMST: if one of v's first φ kNN neighbours has a similar value, v's edges to neighbours
+  whose value is not similar are dropped;
+- y0's forced children: the highest selectivity, lt |{y : a(y) > a(r)}| / n, gt |{y : a(y) < a(r)}| / n.
+
+φ = all candidates (the values are continuous, so the analogue of "the number of labels" exceeds
+both lists). c = 0.1 and 0.2 (env `SIM_C`). The c values are not separate experiments: only
+the trees depend on c, so the reuse methods run once per c, as `hnsw_reuse_c0.1`,
+`hnsw_reuse_c0.2`, `nsg_reuse_c0.1`, `nsg_reuse_c0.2`, and every other method runs once.
+That makes 101 units per dataset. The original ACORN-1 gets its filter as one byte per data
+point: the probes run in increasing a(x), and that one filter row is updated incrementally inside
+the timed loop (n updates over the whole join; ACORN-1 keeps no state between queries, so the order
+does not change its results).
+
 ## Experiment setting
 
 The methods are the ones of the SIFT1M / GloVe1.2M uniform-label study; the labels and the
@@ -78,7 +109,7 @@ y0 rule described below differ.
 | ef / L | k = 10: 10, 20, 40, 80, 160; k = 100: 100, 150, 200, 300, 500 |
 | post-filtering (1, 2, 3) | also ef = 320, 640 (k = 10) and 1000, 2000 (k = 100): its recall is about ef × selectivity / k |
 | VBASE | default term_cond = 50 at every ef for k = 10, and ef = 100 and 150 for k = 100 (larger ones take most of the run); plus its minimum-latency setting, term_cond = 1 at ef = k |
-| φ | the number of labels: 500 (DEEP: C) |
+| φ | the number of labels: 500 (DEEP: C; YFCC: all candidates) |
 | HNSW | M = 32, efC = 200, built single-threaded in row order |
 | NSG | GitHub ZJULearning/nsg, unmodified, L = 40, R = 50, C = 500, built from the exact 100-NN graph |
 | ACORN-1 | faiss `IndexACORNFlat` from github.com/guestrin-lab/ACORN, unmodified, M = 32, γ = 1, M_β = 64 |
@@ -142,7 +173,7 @@ filter and d(x, y) ≤ the exact k-th distance. `recall_id` is the plain id over
 ## Output
 
 ```
-results/<dataset>/            DEEP: results/deep/C<c>/ per label set (dataset name deep_C<c>)
+results/<dataset>/            DEEP: results/deep/C<c>/ per label set (dataset name deep_C<c>); YFCC: results/yfcc_lt/, results/yfcc_gt/
   selfjoin_<dataset>.csv     all rows (merged when the run finishes)
   raw/<filter>_k<k>_<method>_ef<ef>.csv   one file per unit
   logs/run.log               overall progress
@@ -250,11 +281,11 @@ To restart a dataset from scratch, delete `work/<dataset>` and `results/<dataset
 ## Layout
 
 ```
-run.sh                  ./run.sh 1|2|3|4  (4: DEEP X ⋈ Y)
+run.sh                  ./run.sh 1|2|3|4|5|6  (4: DEEP X ⋈ Y; 5, 6: YFCC X ⋈ Y, a(x) < a(y) / a(x) > a(y))
 scripts/datasets.sh     dataset table (files, sizes, md5)
 scripts/get_data.sh     download + md5 check
 scripts/glove_to_fvecs.py
-scripts/fbin_to_fvecs.py  DEEP: first N rows of an .fbin file -> fvecs (standard library only)
+scripts/fbin_to_fvecs.py  DEEP / YFCC: rows of an .fbin / .u8bin file -> float32 fvecs (standard library only)
 scripts/gen_labels.py   DEEP uniform labels for X and Y (already in data/attr; kept for reference)
 scripts/prepare.sh      ground truth, HNSW + φ-MST, NSG, φ-AMST (+ y0), Kruskal tree, ACORN-1 index
 scripts/experiments.sh  the search grid: 81 independent units, JOBS processes at a time
@@ -267,5 +298,6 @@ third_party/hnswlib     hnswlib (Apache-2.0), unmodified
 third_party/demos       ACORN-repo demo headers: ACORN-1/two-hop search, φ-MST construction, VBASE port
 third_party/faiss       the 15 faiss sources ACORN-1 needs, from guestrin-lab/ACORN (MIT), unmodified
 third_party/nsg         GitHub ZJULearning/nsg (MIT), unmodified; boost stand-in in third_party/compat
-data/attr               VecBench label columns; deep_{x,y}_C<c>.ivecs: DEEP uniform labels
+data/attr               VecBench label columns; deep_{x,y}_C<c>.ivecs: DEEP uniform labels;
+                        yfcc_{x,y}_range.f32: YFCC numeric values (VecBench range column)
 ```

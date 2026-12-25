@@ -55,15 +55,32 @@
  *   Forced children: the Y0_FORCE nodes with the highest selectivity among
  *   y0's exact Y0_K nearest X points; selectivity counts Y's labels.
  *
+ * Numeric attributes (ATTR / YATTR ending in .f32; filters lt: a(x) < a(y), gt: a(x) > a(y)).
+ * Two values are SIMILAR if |a - b| < c; similarity takes the place of "same label"
+ * everywhere, and everything else is unchanged:
+ *   phi-MST   among the first phi candidates the nearest one with a similar value,
+ *             else the nearest candidate (the rule of mst_construct.h, re-implemented
+ *             here with the similarity test; the same single insertion pass gives the
+ *             tree of every c)
+ *   phi-AMST  if one of v's first phi kNN neighbours has a similar value, drop v's
+ *             edges to neighbours whose value is not similar
+ *   y0        forced children by selectivity:  lt  |{y : a(y) > a(r)}| / ny
+ *                                              gt  |{y : a(y) < a(r)}| / ny
+ * phi = all candidates (the analogue of "number of distinct labels": the values are
+ * continuous); env PHI overrides. c: env SIM_C (list, default 0.1,0.2).
+ *   -> trees/phimst_hnsw_{lt,gt}_c<c>.tree, trees/phiamst_nsg_{lt,gt}_c<c>.tree
+ *
  *   sj_build hnsw BASE WORK ATTR.ivecs [YBASE YATTR]
  *   sj_build nsg  BASE WORK ATTR.ivecs [YBASE YATTR]
  *   sj_build kruskal BASE WORK ATTR.ivecs [YBASE YATTR]
- *   env: M (32) EFC (200) Y0_EF (200) Y0_K (100) Y0_FORCE (10) PHI (#labels)
+ *   env: M (32) EFC (200) Y0_EF (200) Y0_K (100) Y0_FORCE (10) PHI (#labels; numeric: all)
+ *        SIM_C (numeric only; 0.1,0.2)
  */
 #include <sys/stat.h>
 
 #include <cmath>
 #include <map>
+#include <sstream>
 
 #include "demos/mst_construct.h"
 #include "sj_common.h"
@@ -74,7 +91,9 @@ struct TreeReport {
     double same = 0, meanlen = 0; size_t edges = 0, maxkids = 0, maxdepth = 0; double meandepth = 0;
 };
 
-TreeReport describe(const sj::Tree& t, const std::vector<int>& lab, const float* X, size_t d,
+// same(x, p): x and its parent p have the same label (numeric: similar values)
+template <typename Same>
+TreeReport describe(const sj::Tree& t, const Same& same_attr, const float* X, size_t d,
                     hnswlib::DISTFUNC<float> fn, void* prm) {
     TreeReport r; const size_t n = t.parent.size();
     std::vector<int> depth(n, 0);
@@ -83,7 +102,7 @@ TreeReport describe(const sj::Tree& t, const std::vector<int>& lab, const float*
         int p = t.parent[x];
         if (p >= 0) {
             depth[x] = depth[p] + 1; e++;
-            same += lab[x] == lab[p];
+            same += same_attr(x, p);
             len += std::sqrt(fn(X + (size_t)x * d, X + (size_t)p * d, prm));
         } else depth[x] = 1;
         dsum += depth[x]; r.maxdepth = std::max(r.maxdepth, (size_t)depth[x]);
@@ -104,33 +123,91 @@ void print_tree(const char* name, const std::string& filt, const sj::Tree& t, co
 
 // The Y0_FORCE nodes among y0's ANNS results with the highest selectivity
 // under `filt` (ties: nearer first; y0win is nearest first).
-std::vector<int> forced_children(const std::vector<uint32_t>& y0win, const std::vector<int>& lab,
-                                 const std::map<int, size_t>& cnt, size_t n, const std::string& filt,
-                                 size_t nforce, const char* tag) {
-    const bool eq = filt == "eq";
-    auto sel = [&](uint32_t r) {
-        double s = (double)cnt.at(lab[r]) / n;
-        return eq ? s : 1.0 - s;
-    };
+// sel(r): selectivity of r under the filter; what(r): its attribute for the log
+template <typename Sel, typename What>
+std::vector<int> forced_children(const std::vector<uint32_t>& y0win, const Sel& sel, const What& what,
+                                 const std::string& filt, size_t nforce, const char* tag) {
     std::vector<size_t> idx(y0win.size());
     std::iota(idx.begin(), idx.end(), 0);
     std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return sel(y0win[a]) > sel(y0win[b]); });
     std::vector<int> f;
-    printf("Y0FORCE,%s,%s:", tag, filt.c_str());
+    printf("Y0FORCE,%s,%s:", tag, filt.c_str());   // tag includes c for numeric trees
     for (size_t i = 0; i < idx.size() && f.size() < nforce; i++) {
         uint32_t r = y0win[idx[i]];
         f.push_back((int)r);
-        printf(" %u(rank %zu, label %d, sel %.4f)", r, idx[i], lab[r], sel(r));
+        printf(" %u(rank %zu, %s, sel %.4f)", r, idx[i], what(r).c_str(), sel(r));
     }
     printf("\n");
     return f;
+}
+
+// The phi-MST rule of mst_construct.h (build_index_with_msts, used unchanged for
+// labels) with "same label" replaced by "similar value" |a(cand) - a(i)| < c.
+// Same single insertion pass: before each addPoint, one efC beam search over the
+// prefix already inserted; among the first phi candidates the nearest similar one,
+// else the nearest candidate. One pass gives the tree of every c in `cs`.
+std::unique_ptr<bench::HnswIndex> build_index_with_msts_num(
+        const float* xX, size_t nx, size_t d, const std::vector<float>& a, const std::vector<float>& cs,
+        size_t phi, size_t M, size_t efC, std::vector<std::vector<int>>* parents_out,
+        std::vector<mstc::MstStats>* stats_out) {
+    const size_t T = cs.size();
+    auto h = std::unique_ptr<bench::HnswIndex>(new bench::HnswIndex(d, nx, M, efC));
+    hnswlib::HierarchicalNSW<float>& index = h->index;
+    parents_out->assign(T, std::vector<int>(nx, -1));
+    stats_out->assign(T, mstc::MstStats());
+    std::vector<double> dist_sum(T, 0.0);
+    for (size_t j = 0; j < T; j++) (*stats_out)[j].nx = nx;
+    std::vector<std::pair<float, tableint>> cands;
+    std::vector<int> clab;   // candidate rows, resolved once per insertion
+    double t0 = bench::elapsed();
+    for (size_t i = 0; i < nx; i++) {
+        const float* q = xX + i * d;
+        if (index.cur_element_count > 0) {
+            double tm = bench::elapsed();
+            tableint ep = hybrid::greedyDescend(index, q);
+            auto top = hybrid::searchBaseLayer(index, q, efC, keep_all, std::vector<tableint>{ep},
+                                               hybrid::SearchMode::BEAM);
+            cands.clear(); cands.reserve(top.size());
+            while (!top.empty()) { cands.push_back(top.top()); top.pop(); }
+            std::sort(cands.begin(), cands.end(),
+                      [](const std::pair<float, tableint>& x, const std::pair<float, tableint>& y) { return x.first < y.first; });
+            clab.clear(); clab.reserve(cands.size());
+            for (const auto& c : cands) clab.push_back((int)index.getExternalLabel(c.second));
+            for (size_t j = 0; j < T; j++) {
+                size_t lim = std::min(phi, cands.size());
+                int chosen = -1; float chosen_d = 0.f;
+                for (size_t c = 0; c < lim; c++)
+                    if (std::fabs(a[clab[c]] - a[i]) < cs[j]) {   // nearest similar value
+                        chosen = clab[c]; chosen_d = cands[c].first; (*stats_out)[j].same_label++; break;
+                    }
+                if (chosen < 0 && !cands.empty()) {                // else nearest overall
+                    chosen = clab[0]; chosen_d = cands[0].first; (*stats_out)[j].fallback++;
+                }
+                (*parents_out)[j][i] = chosen;
+                if (chosen >= 0) dist_sum[j] += chosen_d;
+            }
+            double el = bench::elapsed() - tm;
+            for (size_t j = 0; j < T; j++) (*stats_out)[j].mst_s += el;
+        } else {
+            for (size_t j = 0; j < T; j++) (*stats_out)[j].roots++;
+        }
+        index.addPoint(q, i);   // hnswlib's construction, untouched
+    }
+    double total = bench::elapsed() - t0;
+    for (size_t j = 0; j < T; j++) {
+        mstc::MstStats& st = (*stats_out)[j];
+        st.build_s = total;
+        size_t linked = st.same_label + st.fallback;
+        st.mean_parent_dist = linked ? std::sqrt(dist_sum[j] / (double)linked) : 0.0;
+    }
+    return h;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    if (argc != 5 && argc != 7) { fprintf(stderr, "usage: %s hnsw|nsg|kruskal BASE WORK ATTR.ivecs [YBASE YATTR]\n", argv[0]); return 2; }
+    if (argc != 5 && argc != 7) { fprintf(stderr, "usage: %s hnsw|nsg|kruskal BASE WORK ATTR.{ivecs,f32} [YBASE YATTR]\n", argv[0]); return 2; }
     const bool self = argc == 5;
     const std::string stage = argv[1], work = argv[3];
     const size_t M = (size_t)sj::envlist("M", {32})[0];
@@ -141,23 +218,68 @@ int main(int argc, char** argv) {
     double t0 = bench::elapsed();
     size_t d, n;
     float* X = bench::fvecs_read(argv[2], &d, &n);
-    std::vector<int> lab = bench::read_attributes(argv[4]);
-    if (lab.size() != n) { fprintf(stderr, "attribute count mismatch\n"); return 1; }
-    size_t ny = n, dy = d; float* Y = X; std::vector<int> laby;   // data side; = X for a self-join
+    const sj::Attr ax = sj::read_attr(argv[4]);
+    if (ax.size() != n) { fprintf(stderr, "attribute count mismatch\n"); return 1; }
+    const bool num = ax.num;
+    size_t ny = n, dy = d; float* Y = X; sj::Attr ay;   // data side; = X for a self-join
     if (!self) {
         Y = bench::fvecs_read(argv[5], &dy, &ny);
-        laby = bench::read_attributes(argv[6]);
-        if (dy != d || laby.size() != ny) { fprintf(stderr, "%s / %s: dimension or attribute count mismatch\n", argv[5], argv[6]); return 1; }
+        ay = sj::read_attr(argv[6]);
+        if (dy != d || ay.size() != ny || ay.num != num) { fprintf(stderr, "%s / %s: dimension or attribute count/kind mismatch\n", argv[5], argv[6]); return 1; }
     }
+    const std::vector<int>& lab = ax.lab;             // labels of X (label datasets)
+    const sj::Attr& adata = self ? ax : ay;           // data-side attributes (selectivity)
     std::map<int, size_t> cntx, cnt;                  // cnt: data-side label counts (selectivity)
-    for (int a : lab) cntx[a]++;
-    if (self) cnt = cntx; else for (int a : laby) cnt[a]++;
-    for (const auto& kv : cntx) if (!cnt.count(kv.first)) cnt[kv.first] = 0;
-    const size_t PHI = (size_t)sj::envlist("PHI", {(double)cntx.size()})[0];
-    printf("[%.1f s] %s: X %zu x %zu, %zu distinct labels -> phi = %zu%s\n", bench::elapsed() - t0,
-           self ? "self-join" : "two-set join", n, d, cntx.size(), PHI,
-           self ? "" : ("; Y " + std::to_string(ny) + " rows").c_str());
-    const std::vector<std::string> filters = {"eq", "neq"};
+    std::vector<float> vsorted;                       // numeric: data-side values, sorted
+    std::vector<std::string> cnames; std::vector<float> cs;   // numeric: the c values (as given, and parsed)
+    size_t PHI;
+    if (!num) {
+        for (int a : lab) cntx[a]++;
+        if (self) cnt = cntx; else for (int a : adata.lab) cnt[a]++;
+        for (const auto& kv : cntx) if (!cnt.count(kv.first)) cnt[kv.first] = 0;
+        PHI = (size_t)sj::envlist("PHI", {(double)cntx.size()})[0];
+        printf("[%.1f s] %s: X %zu x %zu, %zu distinct labels -> phi = %zu%s\n", bench::elapsed() - t0,
+               self ? "self-join" : "two-set join", n, d, cntx.size(), PHI,
+               self ? "" : ("; Y " + std::to_string(ny) + " rows").c_str());
+    } else {
+        vsorted = adata.val; std::sort(vsorted.begin(), vsorted.end());
+        {   std::string e = sj::envstr("SIM_C", "0.1,0.2"), t; std::stringstream ss(e);
+            while (std::getline(ss, t, ',')) if (!t.empty()) { cnames.push_back(t); cs.push_back(std::stof(t)); } }
+        PHI = (size_t)sj::envlist("PHI", {1e9})[0];
+        std::string cl; for (auto& c : cnames) cl += (cl.empty() ? "" : ",") + c;
+        printf("[%.1f s] %s: X %zu x %zu, numeric attribute (X in [%g, %g]), similar = |a-b| < c, c = %s, phi = %s%s\n",
+               bench::elapsed() - t0, self ? "self-join" : "two-set join", n, d,
+               *std::min_element(ax.val.begin(), ax.val.end()), *std::max_element(ax.val.begin(), ax.val.end()), cl.c_str(),
+               PHI >= 1000000000 ? "all candidates" : std::to_string(PHI).c_str(),
+               self ? "" : ("; Y " + std::to_string(ny) + " rows").c_str());
+    }
+    const std::string phis = PHI >= 1000000000 ? "all" : std::to_string(PHI);
+    const std::vector<std::string> filters = num ? std::vector<std::string>{"lt", "gt"} : std::vector<std::string>{"eq", "neq"};
+    // tree variants: one per c (numeric) or a single one (labels); suffix of the tree file
+    const size_t NV = num ? cs.size() : 1;
+    auto vsuf = [&](size_t v) { return num ? "_c" + cnames[v] : std::string(); };
+    auto same_of = [&](size_t v) {                    // same label / similar value, on X
+        const float c = num ? cs[v] : 0.f;
+        return [&ax, num, c](int x, int p) { return num ? std::fabs(ax.val[x] - ax.val[p]) < c : ax.lab[x] == ax.lab[p]; };
+    };
+    // forced children of y0 under filter filt (selectivity on the data side)
+    auto forced_of = [&](const std::vector<uint32_t>& cand, const std::string& filt, const std::string& tag) {
+        if (!num) {
+            const bool eq = filt == "eq";
+            auto sel = [&](uint32_t r) { double s = (double)cnt.at(lab[r]) / ny; return eq ? s : 1.0 - s; };
+            auto what = [&](uint32_t r) { return "label " + std::to_string(lab[r]); };
+            return forced_children(cand, sel, what, filt, Y0_FORCE, tag.c_str());
+        }
+        const bool lt = filt == "lt";
+        auto sel = [&](uint32_t r) {
+            const float a = ax.val[r];
+            size_t m = lt ? (size_t)(vsorted.end() - std::upper_bound(vsorted.begin(), vsorted.end(), a))
+                          : (size_t)(std::lower_bound(vsorted.begin(), vsorted.end(), a) - vsorted.begin());
+            return (double)m / ny;
+        };
+        auto what = [&](uint32_t r) { char b[48]; snprintf(b, sizeof(b), "a %.4f", ax.val[r]); return std::string(b); };
+        return forced_children(cand, sel, what, filt, Y0_FORCE, tag.c_str());
+    };
     mkdir((work + "/trees").c_str(), 0755);
     mkdir((work + "/index").c_str(), 0755);
     hnswlib::L2Space sp(d);
@@ -187,9 +309,10 @@ int main(int argc, char** argv) {
             printf("[%.1f s] HNSW over Y built in %.1f s -> %s  maxlevel=%d ep=%u\n", bench::elapsed() - t0,
                    bench::elapsed() - tb, hpath, hy->index.maxlevel_, hy->index.enterpoint_node_);
         }
-        printf("[%.1f s] building HNSW M=%zu efC=%zu over %s%zu points + phi-MST (phi = %zu), single thread\n",
-               bench::elapsed() - t0, M, EFC, self ? "" : "X (for its phi-MST only) ", n, PHI);
-        auto h = mstc::build_index_with_msts(X, n, d, {lab}, {PHI}, M, EFC, &parents, &st);
+        printf("[%.1f s] building HNSW M=%zu efC=%zu over %s%zu points + phi-MST (phi = %s), single thread\n",
+               bench::elapsed() - t0, M, EFC, self ? "" : "X (for its phi-MST only) ", n, phis.c_str());
+        auto h = num ? build_index_with_msts_num(X, n, d, ax.val, cs, PHI, M, EFC, &parents, &st)
+                     : mstc::build_index_with_msts(X, n, d, {lab}, {PHI}, M, EFC, &parents, &st);
         for (size_t i = 0; i < n; i++)
             if (h->index.getExternalLabel((tableint)i) != i) { fprintf(stderr, "internal id != row\n"); return 1; }
         if (self) h->index.saveIndex(hpath);
@@ -197,9 +320,11 @@ int main(int argc, char** argv) {
                bench::elapsed() - t0, st[0].build_s, st[0].mst_s, self ? (" -> " + std::string(hpath)).c_str() : " (not kept)",
                h->index.maxlevel_, h->index.enterpoint_node_);
         auto& index = self ? h->index : hy->index;     // the search index
-        const mstc::MstStats& s = st[0];
-        printf("PHIMST,phi=%zu,same_label_parent=%zu,fallback_nearest=%zu,no_candidate=%zu,same_frac=%.4f\n",
-               PHI, s.same_label, s.fallback, s.roots, s.same_label_frac());
+        for (size_t v = 0; v < NV; v++) {
+            const mstc::MstStats& s = st[v];
+            printf("PHIMST,%sphi=%s,same_label_parent=%zu,fallback_nearest=%zu,no_candidate=%zu,same_frac=%.4f\n",
+                   num ? ("c=" + cnames[v] + ",").c_str() : "", phis.c_str(), s.same_label, s.fallback, s.roots, s.same_label_frac());
+        }
         // y0 = the search index's entry point; its ANNS on that index
         const int y0 = (int)index.enterpoint_node_;
         const float* qy = Y + (size_t)y0 * d;
@@ -211,17 +336,19 @@ int main(int argc, char** argv) {
         std::vector<uint32_t> y0win;
         for (size_t i = 0; i < cand.size() && i < Y0_K; i++) y0win.push_back(cand[i].second);
         const std::vector<uint32_t> y0nx = self ? y0win : nearest_x(qy);   // tree candidates (X ids)
+        for (size_t v = 0; v < NV; v++)
         for (const std::string& filt : filters) {
-            std::vector<int> forced = forced_children(y0nx, lab, cnt, ny, filt, Y0_FORCE, "phimst_hnsw");
+            const std::string name = "phimst_hnsw" + vsuf(v);
+            std::vector<int> forced = forced_of(y0nx, filt, name);
             std::vector<sj::Edge> E; E.reserve(n);
             for (size_t i = 0; i < n; i++) {
-                int p = parents[0][i];
+                int p = parents[v][i];
                 if (p >= 0) E.push_back({fn(X + i * d, X + (size_t)p * d, prm), (int)i, p});
             }
             sj::KruskalStats ks;
             sj::Tree t = sj::kruskal_tree(E, n, y0, y0win, &ks, &forced);
-            t.save(work + "/trees/phimst_hnsw_" + filt + ".tree");
-            print_tree("phimst_hnsw", filt, t, ks, describe(t, lab, X, d, fn, prm));
+            t.save(work + "/trees/phimst_hnsw_" + filt + vsuf(v) + ".tree");
+            print_tree(name.c_str(), filt, t, ks, describe(t, same_of(v), X, d, fn, prm));
         }
     } else if (stage == "nsg") {
         size_t kn, kk, kn2, kk2;
@@ -238,29 +365,33 @@ int main(int argc, char** argv) {
         std::vector<uint32_t> y0win;
         for (size_t i = 0; i < pool.size() && i < Y0_K; i++) y0win.push_back(pool[i].id);
         const std::vector<uint32_t> y0nx = self ? y0win : nearest_x(Y + (size_t)y0 * d);
-        // phi-AMST edge set (filter-independent)
-        std::vector<sj::Edge> E0; E0.reserve(n * kk / 2);
-        size_t filtered_nodes = 0;
-        for (size_t v = 0; v < n; v++) {
-            const int* nb = KI.data() + v * kk; const float* nd = KD.data() + v * kk;
-            bool similar = false;
-            for (size_t r = 0; r < PHI && r < kk; r++) if (nb[r] >= 0 && lab[nb[r]] == lab[v]) { similar = true; break; }
-            filtered_nodes += similar;
-            for (size_t r = 0; r < kk; r++) {
-                if (nb[r] < 0) continue;
-                if (similar && lab[nb[r]] != lab[v]) continue;
-                E0.push_back({nd[r], (int)v, nb[r]});
+        for (size_t v = 0; v < NV; v++) {
+            auto same = same_of(v);
+            // phi-AMST edge set (filter-independent)
+            std::vector<sj::Edge> E0; E0.reserve(n * kk / 2);
+            size_t filtered_nodes = 0;
+            for (size_t u = 0; u < n; u++) {
+                const int* nb = KI.data() + u * kk; const float* nd = KD.data() + u * kk;
+                bool similar = false;
+                for (size_t r = 0; r < PHI && r < kk; r++) if (nb[r] >= 0 && same(nb[r], (int)u)) { similar = true; break; }
+                filtered_nodes += similar;
+                for (size_t r = 0; r < kk; r++) {
+                    if (nb[r] < 0) continue;
+                    if (similar && !same(nb[r], (int)u)) continue;
+                    E0.push_back({nd[r], (int)u, nb[r]});
+                }
             }
-        }
-        printf("PHIAMST,phi=%zu,nodes_filtered=%zu (%.4f),edges_kept=%zu of %zu\n", PHI, filtered_nodes,
-               (double)filtered_nodes / n, E0.size(), n * kk);
-        for (const std::string& filt : filters) {
-            std::vector<int> forced = forced_children(y0nx, lab, cnt, ny, filt, Y0_FORCE, "phiamst_nsg");
-            std::vector<sj::Edge> E = E0;
-            sj::KruskalStats ks;
-            sj::Tree t = sj::kruskal_tree(E, n, y0, y0win, &ks, &forced);
-            t.save(work + "/trees/phiamst_nsg_" + filt + ".tree");
-            print_tree("phiamst_nsg", filt, t, ks, describe(t, lab, X, d, fn, prm));
+            printf("PHIAMST,%sphi=%s,nodes_filtered=%zu (%.4f),edges_kept=%zu of %zu\n",
+                   num ? ("c=" + cnames[v] + ",").c_str() : "", phis.c_str(), filtered_nodes, (double)filtered_nodes / n, E0.size(), n * kk);
+            for (const std::string& filt : filters) {
+                const std::string name = "phiamst_nsg" + vsuf(v);
+                std::vector<int> forced = forced_of(y0nx, filt, name);
+                std::vector<sj::Edge> E = E0;
+                sj::KruskalStats ks;
+                sj::Tree t = sj::kruskal_tree(E, n, y0, y0win, &ks, &forced);
+                t.save(work + "/trees/phiamst_nsg_" + filt + vsuf(v) + ".tree");
+                print_tree(name.c_str(), filt, t, ks, describe(t, same, X, d, fn, prm));
+            }
         }
     } else if (stage == "kruskal") {
         sj::NSG g = sj::load_nsg(work + "/index/nsg.nsg", ny);
@@ -283,7 +414,7 @@ int main(int argc, char** argv) {
         sj::KruskalStats ks;
         sj::Tree t = sj::kruskal_tree(E, n, y0, {}, &ks);
         t.save(work + "/trees/kruskal_nsg.tree");
-        print_tree("kruskal_nsg", "any", t, ks, describe(t, lab, X, d, fn, prm));
+        print_tree("kruskal_nsg", "any", t, ks, describe(t, same_of(0), X, d, fn, prm));   // numeric: similar at the first c
     } else {
         fprintf(stderr, "unknown stage %s\n", stage.c_str()); return 2;
     }

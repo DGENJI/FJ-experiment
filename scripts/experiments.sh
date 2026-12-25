@@ -8,7 +8,9 @@
 # repository count too.
 #   scripts/experiments.sh NAME BASE.fvecs ATTR.ivecs WORK RES [YBASE.fvecs YATTR.ivecs]
 #   (YBASE YATTR: two-set join, X = BASE probes, Y = YBASE data)
-# env: JOBS (4; capped by the number of cores and by 90% of RAM), FILTERS (eq),
+# env: JOBS (4; capped by the number of cores and by 90% of RAM), FILTERS (eq; numeric: lt or gt),
+#      SIM_C (numeric attributes: the c values; hnsw_reuse / nsg_reuse run once per c, as
+#      hnsw_reuse_c<c> / nsg_reuse_c<c>),
 #      SHARED_POOL=<lock file>: JOBS counts all of this user's sj_run / sj_acorn processes,
 #      so several experiments.sh (DEEP1M's label sets) share one pool,
 #      KS (10,100), METHODS, EFS_K10, EFS_K100, POST_K10, POST_K100, VBASE_K100
@@ -19,6 +21,13 @@ YARGS=(); [ -n "${6:-}" ] && YARGS=("$6" "$7")
 JOBS=${JOBS:-4}
 FILTERS=${FILTERS:-eq} KS=${KS:-10,100}
 METHODS=${METHODS:-vbase,vbase_tc1,faiss_acorn1,hnsw_reuse,nsg_reuse,nsg_simjoin_post,nsg_post,hnsw_post}
+if [ -n "${SIM_C:-}" ]; then              # numeric attribute: one reuse method per c
+  ms=""
+  for m in ${METHODS//,/ }; do
+    case $m in hnsw_reuse|nsg_reuse) for c in ${SIM_C//,/ }; do ms+="${m}_c$c,"; done ;; *) ms+="$m," ;; esac
+  done
+  METHODS=${ms%,}
+fi
 EFS_K10=${EFS_K10:-10,20,40,80,160}
 EFS_K100=${EFS_K100:-100,150,200,300,500}
 POST_K10=${POST_K10-320,640}            # extra ef of the *_post methods (post-filtering needs ef ~ k / selectivity)
@@ -32,7 +41,7 @@ ts() { date '+%F %T'; }
 # ---- memory guard: per-process footprint ~ vectors + HNSW + NSG + one GT list + results
 fsz() { stat -c %s "$1" 2>/dev/null || echo 0; }
 per=$(( $(fsz "$BASE") + $(fsz "${6:-/nonexistent}") + $(fsz "$W"/index/hnsw_M32_efc200.bin) + $(fsz "$W"/index/nsg.nsg) \
-        + 2 * $(fsz "$W"/gt/eq.ivecs) + $(fsz "$W"/gt/eq.ivecs) / 2 ))
+        + 5 * $(fsz "$W/gt/${FILTERS%%,*}.ivecs") / 2 ))
 mem=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) * 1024 ))   # kB -> bytes in bash (awk prints big numbers as 2.7e+11)
 fit=$(( mem * 9 / 10 / (per > 0 ? per : 1) )); [ $fit -lt 1 ] && fit=1
 if [ "$JOBS" -gt "$fit" ]; then

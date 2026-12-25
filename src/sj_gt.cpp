@@ -5,6 +5,8 @@
  *   knn100   the 100 nearest y, unfiltered (also the NSG input graph)
  *   eq       the 100 nearest y with attr[y] == attr[x]
  *   neq      the 100 nearest y with attr[y] != attr[x]
+ * Numeric attributes (ATTR / YATTR ending in .f32): the lists are knn100, lt
+ * (100 nearest y with a(x) < a(y)) and gt (100 nearest y with a(x) > a(y)).
  * Each list is written as .ivecs (ids, nearest first; ties by id) and .fvecs
  * (squared L2), plus knn100.graph in the efanna format GitHub NSG reads
  * (per node: uint32 K, then K uint32 ids).
@@ -23,7 +25,7 @@
  * BLAS: any library exporting cblas_sgemm (OpenBLAS, MKL, BLIS, ...). For MKL
  * set MKL_THREADING_LAYER=GNU (run.sh does).
  *
- *   sj_gt BASE.fvecs ATTR.ivecs OUT_DIR [YBASE.fvecs YATTR.ivecs]
+ *   sj_gt BASE.fvecs ATTR.{ivecs,f32} OUT_DIR [YBASE.fvecs YATTR.{ivecs,f32}]
  *   env: K (100) MARGIN (28) QB (2048) YB (32768) VERIFY (200)
  */
 #include <omp.h>
@@ -38,6 +40,16 @@ extern "C" void cblas_sgemm(int layout, int transa, int transb, int m, int n, in
 static constexpr int kRowMajor = 101, kNoTrans = 111, kTrans = 112;
 
 namespace {
+
+// which filtered list a data point y falls into for probe i: 1 or 2 (0 = neither)
+struct ClsLab {                  // 1 = eq, 2 = neq
+    const int* labx; const int* lab;
+    inline int operator()(size_t i, size_t y) const { return lab[y] == labx[i] ? 1 : 2; }
+};
+struct ClsNum {                  // 1 = lt (a(x) < a(y)), 2 = gt (a(x) > a(y)), 0 = equal values
+    const float* vx; const float* v;
+    inline int operator()(size_t i, size_t y) const { return v[y] > vx[i] ? 1 : v[y] < vx[i] ? 2 : 0; }
+};
 
 struct Heaps {                   // fixed-size max-heaps, one per (row, list)
     size_t K, L;
@@ -82,22 +94,27 @@ int main(int argc, char** argv) {
 
     size_t d, n;
     float* X = bench::fvecs_read(argv[1], &d, &n);
-    std::vector<int> labx = bench::read_attributes(argv[2]);
-    if (labx.size() != n) { fprintf(stderr, "%s has %zu attributes, base has %zu rows\n", argv[2], labx.size(), n); return 1; }
+    sj::Attr ax = sj::read_attr(argv[2]);
+    if (ax.size() != n) { fprintf(stderr, "%s has %zu attributes, base has %zu rows\n", argv[2], ax.size(), n); return 1; }
     size_t dy = d, ny = n; float* Y = X;          // the data side; = X for a self-join
-    std::vector<int> laby;
+    sj::Attr ay;
     if (!self) {
         Y = bench::fvecs_read(argv[4], &dy, &ny);
-        laby = bench::read_attributes(argv[5]);
-        if (dy != d || laby.size() != ny) { fprintf(stderr, "%s / %s: dimension or attribute count mismatch\n", argv[4], argv[5]); return 1; }
+        ay = sj::read_attr(argv[5]);
+        if (dy != d || ay.size() != ny || ay.num != ax.num) { fprintf(stderr, "%s / %s: dimension or attribute count/kind mismatch\n", argv[4], argv[5]); return 1; }
     }
-    const std::vector<int>& lab = self ? labx : laby;   // labels of the data side
-    const size_t L = 3;                         // knn100, eq, neq
-    const char* names[L] = {"knn100", "eq", "neq"};
+    const sj::Attr& a = self ? ax : ay;           // attributes of the data side
+    const bool num = ax.num;
+    const ClsLab clab{ax.lab.data(), a.lab.data()};
+    const ClsNum cnum{ax.val.data(), a.val.data()};
+    auto cls = [&](size_t i, size_t y) { return num ? cnum(i, y) : clab(i, y); };
+    const size_t L = 3;                         // knn100, eq, neq  (numeric: knn100, lt, gt)
+    const char* names[L] = {"knn100", num ? "lt" : "eq", num ? "gt" : "neq"};
     hnswlib::L2Space sp(d);
     auto fn = sp.get_dist_func(); void* prm = sp.get_dist_func_param();
-    printf("[%.1f s] %s: %zu probes x %zu data, d=%zu, K=%zu (candidates %zu), lists knn100/eq/neq, %d threads\n",
-           bench::elapsed() - t0, self ? "self-join" : "two-set join", n, ny, d, K, KC, omp_get_max_threads());
+    printf("[%.1f s] %s: %zu probes x %zu data, d=%zu, K=%zu (candidates %zu), lists %s/%s/%s, %d threads\n",
+           bench::elapsed() - t0, self ? "self-join" : "two-set join", n, ny, d, K, KC, names[0], names[1], names[2],
+           omp_get_max_threads());
 
     auto norms = [&](const float* A, size_t m) {
         std::vector<float> r(m);
@@ -119,6 +136,7 @@ int main(int argc, char** argv) {
             const size_t nb = std::min(YB, ny - y0);
             cblas_sgemm(kRowMajor, kNoTrans, kTrans, (int)nq, (int)nb, (int)d, 1.0f,
                         X + q0 * d, (int)d, Y + y0 * d, (int)d, 0.0f, IP.data(), (int)nb);
+            auto scan = [&](const auto& cl) {     // instantiated per attribute kind
 #pragma omp parallel for schedule(static)
             for (size_t r = 0; r < nq; r++) {
                 const size_t i = q0 + r;
@@ -126,17 +144,18 @@ int main(int argc, char** argv) {
                 const float* ip = IP.data() + r * nb;
                 float thr[L];
                 for (size_t l = 0; l < L; l++) thr[l] = H.thr(r, l);
-                const int ql = labx[i];
                 for (size_t j = 0; j < nb; j++) {
                     const size_t y = y0 + j;
                     if (self && y == i) continue;
                     float dv = ni + nrmd[y] - 2.0f * ip[j];
                     if (dv < 0) dv = 0;
                     if (dv < thr[0]) { H.push(r, 0, dv, (int)y); thr[0] = H.thr(r, 0); }
-                    const size_t l = lab[y] == ql ? 1 : 2;
-                    if (dv < thr[l]) { H.push(r, l, dv, (int)y); thr[l] = H.thr(r, l); }
+                    const int l = cl(i, y);
+                    if (l > 0 && dv < thr[l]) { H.push(r, l, dv, (int)y); thr[l] = H.thr(r, l); }
                 }
             }
+            };
+            if (num) scan(cnum); else scan(clab);
         }
         // re-score the candidates with L2Sqr, keep the best K by (distance, id)
 #pragma omp parallel for schedule(static) reduction(+ : short_lists)
@@ -190,7 +209,8 @@ int main(int argc, char** argv) {
                 if (self && y == i) continue;
                 float dv = fn(X + i * d, Y + y * d, prm);
                 all[0].push_back(dv);
-                all[lab[y] == labx[i] ? 1 : 2].push_back(dv);
+                const int l = cls(i, y);
+                if (l > 0) all[l].push_back(dv);
             }
             for (size_t l = 0; l < L; l++) {
                 const size_t m = std::min(K, all[l].size());
@@ -201,7 +221,7 @@ int main(int argc, char** argv) {
                     if (gd[r] != all[l][r]) bad++;
                     int y = gi[r];
                     bool ok = y >= 0 && (size_t)y < ny && !(self && (size_t)y == i);
-                    if (ok && l > 0) ok = (l == 1) == (lab[y] == labx[i]);
+                    if (ok && l > 0) ok = cls(i, (size_t)y) == (int)l;
                     if (ok) ok = fn(X + i * d, Y + (size_t)y * d, prm) == gd[r];
                     if (!ok) viol++;
                 }
