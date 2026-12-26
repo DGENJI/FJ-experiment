@@ -1,4 +1,4 @@
-# Filtered join experiments (VecBench label datasets; DEEP X ⋈ Y; YFCC X ⋈ Y with a numeric attribute)
+# Filtered join experiments (VecBench label datasets; DEEP X ⋈ Y; YFCC X ⋈ Y with a numeric attribute; GloVe angular and SIFT with uniform labels)
 
 Datasets 1–3 are self-joins: X is joined with itself (Y = X). For every x, the task is to find
 the k nearest y ≠ x whose label passes the filter. The labels are VecBench's `equal` attribute,
@@ -15,16 +15,22 @@ the k nearest y in Y with label(y) = label(x).
 ./run.sh 4      # DEEP       X ⋈ Y, 1,000,000 x 96 each (rows 0–1M and 1M–2M of DEEP10M), C = 5, 10, 15
 ./run.sh 5      # YFCC       X ⋈ Y, 1,000,000 x 192 each (rows 0–1M and 1M–2M of YFCC-10M), numeric attribute, a(x) < a(y)
 ./run.sh 6      # YFCC       the same, a(x) > a(y)
+./run.sh 7      # GloVe1.2M  ANGULAR: unit-length vectors, uniform labels C = 5, 10, 20, self-join
+./run.sh 8      # SIFT1M     uniform labels C = 5, 10, 20, self-join (the local SIFT1M study, exactly)
 ```
 
 Datasets 5 and 6 (YFCC) join two different sets with a **numeric** attribute instead of a label;
 see *YFCC: numeric attribute* below.
 
+Datasets 7 and 8 are self-joins with the uniform labels of the SIFT1M / GloVe1.2M study
+(C = 5, 10, 20, one complete experiment per C); see *GloVe angular and SIFT uniform* below.
+
 One command per dataset does everything: build, fetch and verify the vectors, prepare,
 run all searches. Re-running the same command resumes where it stopped: vectors, prepared data
 and result rows that already exist are kept (see *Updating*). Results go to
 `results/<dataset>/`; intermediate data goes to `work/<dataset>/`. DEEP is three complete
-experiments, one per label set: `results/deep/C5/`, `C10/`, `C15/` (and `work/deep/C<c>/`).
+experiments, one per label set: `results/deep/C5/`, `C10/`, `C15/` (and `work/deep/C<c>/`);
+7 and 8 likewise: `results/glove_angular/C5/`, `C10/`, `C20/` and `results/sift_uniform/C<c>/`.
 
 ## Requirements
 
@@ -46,6 +52,8 @@ checks their md5 against the exact files these experiments were designed on:
 | 1 | SIFT | `ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz` | `469e2c5345fa5c655db16305970e0b42` |
 | 2 | GIST | `ftp://ftp.irisa.fr/local/texmex/corpus/gist.tar.gz` | `b77185fcf47fde607da6343d435165d8` |
 | 3 | GloVe | `http://downloads.cs.stanford.edu/nlp/data/glove.twitter.27B.zip`, 200-d file → fvecs (zip md5 `2d4ef08e896a46cd1bacedd0be5d0e75`) | `7cca61133aad78c43aa92d9990c16c72` |
+| 7 | GloVe angular | dataset 3's file with every vector scaled to unit length (`scripts/normalize_fvecs.py`, pure Python, deterministic; reuses `data/vectors/glove1.2m_base.fvecs` when dataset 3 ran on that server) | `10965b0404f91c005d1129a7303c0602` |
+| 8 | SIFT uniform | dataset 1's file (shared) | `469e2c5345fa5c655db16305970e0b42` |
 | 5, 6 | YFCC | first 2,000,000 rows of Big-ANN `https://dl.fbaipublicfiles.com/billion-scale-ann-benchmarks/yfcc100M/base.10M.u8bin` (192-d uint8 CLIP; HTTP range request, 384 MB; md5 of that part `e2cc256c03563b769ea4d712f41864ad`), split into X and Y like DEEP → two float32 fvecs | X `88dba620d0da7926b00bb9d52c225da4`, Y `80036c5b694ebab33f43e352b97ed668` |
 | 4 | DEEP | first 2,000,000 rows of `https://storage.yandexcloud.net/yandex-research/ann-datasets/DEEP/base.10M.fbin` (HTTP range request, 768 MB; md5 of that part `de06aa0e8506d696b07eb6d5fa943e0d`), split into X = rows 0–999,999 and Y = rows 1,000,000–1,999,999 → two fvecs | X `c92533883bdb0a52b54272b23806bae5`, Y `d142e551372088030eec0c4611273e1b` |
 
@@ -59,6 +67,22 @@ and Y: for C = 5, 10, 15, every row gets a label drawn uniformly from 1..C
 Y: 20262217), so the eq selectivity is about 1/C for every probe. The files are
 `data/attr/deep_x_C<c>.ivecs` and `deep_y_C<c>.ivecs`; their md5 values are in
 `scripts/datasets.sh`. Every step that uses labels runs per label set; DEEP's φ is C.
+
+**GloVe angular and SIFT uniform (datasets 7, 8).** Both repeat the SIFT1M / GloVe1.2M
+uniform-label study on the servers, so that every dataset runs with the same code and setting.
+
+- Labels: the study's exact files, `data/attr/glove_u_C<c>.ivecs` (1,193,514 rows) and
+  `sift_u_C<c>.ivecs` (1,000,000 rows), C = 5, 10, 20: `scripts/gen_labels.py` with the default
+  seed (SIFT's C = 5 and 10 are byte-identical to DEEP's `deep_x_C5` / `deep_x_C10`). φ = C.
+- GloVe angular: every vector is divided by its length. On unit vectors, squared L2 ranks
+  neighbours exactly like cosine distance (|x − y|² = 2 − 2 cos(x, y)), so all code keeps using L2.
+  Raw GloVe (dataset 3) has lengths from 0.03 to 16.6, which leaves NSG's pruning with very few
+  edges and a few huge hubs.
+- Grid: as below, except VBASE at k = 100, which runs all five ef (100, 150, 200, 300, 500), as in
+  the study. `vbase_tc1` is the study's minimum-latency VBASE point.
+- Difference from the study's own runs: the y0 rule below (the study let Kruskal pick y0's
+  children). With uniform labels every candidate has the same selectivity, so y0's forced
+  children are simply its 10 nearest points; it changes about 10 of the 1M tree edges.
 
 **DEEP as a two-set join.** X holds the probes and Y the data. The search structures are built
 over Y: HNSW, NSG (from Y's exact 100-NN graph) and the ACORN-1 index. The join trees are built
@@ -108,8 +132,8 @@ y0 rule described below differ.
 | k | 10, 100 |
 | ef / L | k = 10: 10, 20, 40, 80, 160; k = 100: 100, 150, 200, 300, 500 |
 | post-filtering (1, 2, 3) | also ef = 320, 640 (k = 10) and 1000, 2000 (k = 100): its recall is about ef × selectivity / k |
-| VBASE | default term_cond = 50 at every ef for k = 10, and ef = 100 and 150 for k = 100 (larger ones take most of the run); plus its minimum-latency setting, term_cond = 1 at ef = k |
-| φ | the number of labels: 500 (DEEP: C; YFCC: all candidates) |
+| VBASE | default term_cond = 50 at every ef for k = 10, and ef = 100 and 150 for k = 100 (larger ones take most of the run; 7, 8: all five); plus its minimum-latency setting, term_cond = 1 at ef = k |
+| φ | the number of labels: 500 (DEEP, 7, 8: C; YFCC: all candidates) |
 | HNSW | M = 32, efC = 200, built single-threaded in row order |
 | NSG | GitHub ZJULearning/nsg, unmodified, L = 40, R = 50, C = 500, built from the exact 100-NN graph |
 | ACORN-1 | faiss `IndexACORNFlat` from github.com/guestrin-lab/ACORN, unmodified, M = 32, γ = 1, M_β = 64 |
@@ -173,7 +197,8 @@ filter and d(x, y) ≤ the exact k-th distance. `recall_id` is the plain id over
 ## Output
 
 ```
-results/<dataset>/            DEEP: results/deep/C<c>/ per label set (dataset name deep_C<c>); YFCC: results/yfcc_lt/, results/yfcc_gt/
+results/<dataset>/            DEEP: results/deep/C<c>/ per label set (dataset name deep_C<c>); YFCC: results/yfcc_lt/, results/yfcc_gt/;
+                              7: results/glove_angular/C<c>/ (glove_ang_C<c>); 8: results/sift_uniform/C<c>/ (sift_C<c>)
   selfjoin_<dataset>.csv     all rows (merged when the run finishes)
   raw/<filter>_k<k>_<method>_ef<ef>.csv   one file per unit
   logs/run.log               overall progress
@@ -203,13 +228,13 @@ Each dataset runs as many search processes in parallel as `JOBS` allows (default
 JOBS=16 ./run.sh 2      # GIST with 16 concurrent search processes
 ```
 
-The grid has 81 units (one method, k and ef each). Units are independent, the reuse methods
+The grid has 81 units (one method, k and ef each; 84 for datasets 7 and 8). Units are independent, the reuse methods
 included, because every run starts from empty results. Each unit runs as its own
 single-threaded process, roughly most expensive first. `JOBS` is capped at the number of cores
 and so that the processes fit in 90% of RAM; the effective value is printed and written to
 `env.txt` (one block per start).
 
-DEEP (`./run.sh 4`) runs its three label sets at the same time; their 3 × 81 units share one
+DEEP (`./run.sh 4`), 7 and 8 run their three label sets at the same time; their 3 × 81 units (7, 8: 3 × 84) share one
 pool of `JOBS` processes. That pool counts all of your `sj_run` / `sj_acorn` processes on the
 machine, so searches of another dataset running there take slots from it too.
 

@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Fetch the base vectors of one dataset into data/vectors/ and verify them
 # byte-for-byte (md5) against the files the experiments were designed on.
-#   scripts/get_data.sh 1|2|3|4|5|6
+#   scripts/get_data.sh 1|2|3|4|5|6|7|8
 # Sources (all verified to reproduce the exact bytes):
 #   SIFT, GIST  texmex corpus  ftp://ftp.irisa.fr/local/texmex/corpus/{sift,gist}.tar.gz
 #   GloVe       http://downloads.cs.stanford.edu/nlp/data/glove.twitter.27B.zip
 #               (200-d file, converted to fvecs)
+#   GloVe angular (7)  the GloVe file above with every vector scaled to unit length
+#               (scripts/normalize_fvecs.py; deterministic, md5-checked); reuses
+#               data/vectors/glove1.2m_base.fvecs of dataset 3 when it is there
+#   SIFT uniform (8)   the SIFT file above (shared with dataset 1)
 #   DEEP        the first 2,000,000 rows of Yandex DEEP10M (96-d, unit norm), fetched with an
 #               HTTP range request (768 MB of the 3.8 GB file), split into X = rows 0 .. 999,999
 #               and Y = rows 1,000,000 .. 1,999,999, each converted to fvecs:
@@ -33,6 +37,13 @@ if [ -f "$OUT" ] && check "$OUT" "$DS_MD5" && { [ -z "$YOUT" ] || { [ -f "$YOUT"
   echo "$OUT${YOUT:+ and $YOUT} present, md5 OK"; exit 0; fi
 
 PY=${PY:-python3}
+if [ "$DS" = glove_angular ]; then    # derived file: get the raw GloVe (dataset 3), then normalize it
+  scripts/get_data.sh 3
+  echo "normalizing data/vectors/glove1.2m_base.fvecs to unit length"
+  $PY scripts/normalize_fvecs.py data/vectors/glove1.2m_base.fvecs "$OUT"
+  check "$OUT" "$DS_MD5" || { echo "$OUT: md5 MISMATCH (expected $DS_MD5)"; exit 1; }
+  echo "$OUT: md5 OK"; exit 0
+fi
 TMP=data/vectors/tmp_$DS; mkdir -p "$TMP"
 if [ -n "${DATA_SRC:-}" ]; then
   for f in $DS_FILE $DS_YFILE; do
@@ -41,12 +52,13 @@ if [ -n "${DATA_SRC:-}" ]; then
   done
 else
   case $DS in
-    sift|gist)
-      URL=ftp://ftp.irisa.fr/local/texmex/corpus/$DS.tar.gz
+    sift|gist|sift_uniform)
+      SRC=${DS%_uniform}
+      URL=ftp://ftp.irisa.fr/local/texmex/corpus/$SRC.tar.gz
       echo "downloading $URL"
-      curl -fL --retry 5 -C - --progress-bar -o "$TMP/$DS.tar.gz" "$URL"
-      tar xzf "$TMP/$DS.tar.gz" -C "$TMP" "$DS/$DS_FILE"
-      mv "$TMP/$DS/$DS_FILE" "$OUT" ;;
+      curl -fL --retry 5 -C - --progress-bar -o "$TMP/$SRC.tar.gz" "$URL"
+      tar xzf "$TMP/$SRC.tar.gz" -C "$TMP" "$SRC/$DS_FILE"
+      mv "$TMP/$SRC/$DS_FILE" "$OUT" ;;
     glove)
       # plain HTTP (like the FTP sources above): no TLS certificate store needed.
       # The zip is md5-checked before use, so integrity does not rest on TLS.

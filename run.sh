@@ -6,25 +6,28 @@
 #   ./run.sh 4      # DEEP X ⋈ Y (two 1,000,000 x 96 slices of DEEP10M), uniform labels C = 5, 10, 15
 #   ./run.sh 5      # YFCC X ⋈ Y (two 1,000,000 x 192 slices of YFCC-10M), numeric attribute, a(x) < a(y)
 #   ./run.sh 6      # the same with a(x) > a(y)
+#   ./run.sh 7      # GloVe1.2M ANGULAR (unit-length vectors), uniform labels C = 5, 10, 20
+#   ./run.sh 8      # SIFT1M, uniform labels C = 5, 10, 20 (the local SIFT1M study, exactly)
 # Steps: build -> fetch + verify vectors -> ground truth, HNSW + phi-MST, NSG,
 # phi-AMST, Kruskal tree, ACORN-1 index -> the searches (eq; k x method x ef).
 # DEEP is a two-set join (probes X, data Y; trees over X, search graphs over Y). It runs
 # these steps once per label set (C = 5, 10, 15), the label sets in parallel, and its
-# searches share one pool of JOBS processes.
+# searches share one pool of JOBS processes. 7 and 8 do the same per C = 5, 10, 20 (self-joins).
 # YFCC (5, 6) is a two-set join with a numeric attribute; "same label" becomes |a - b| < c
 # in the trees, for c = 0.1 and 0.2 (env SIM_C), and both c run in the same experiment.
 # Re-running resumes: vectors, prepared data and result rows that exist are kept.
-# Output: results/<dataset>/ (CSV + logs; DEEP: results/deep/C<c>/). Intermediate data: work/<dataset>/.
+# Output: results/<dataset>/ (CSV + logs; DEEP, 7, 8: results/<dataset>/C<c>/). Intermediate data: work/<dataset>/.
 # Env: JOBS (4 concurrent search processes; e.g. JOBS=16 ./run.sh 2),
 #      THREADS (nproc, for preparation; split between DEEP's label sets),
 #      DATA_SRC (dir or user@host:/dir that already holds the vectors).
 set -euo pipefail
 cd "$(dirname "$0")"
-[ $# -eq 1 ] || { sed -n '2,8p' "$0"; exit 2; }
+[ $# -eq 1 ] || { sed -n '2,10p' "$0"; exit 2; }
 source scripts/datasets.sh
 ds_select "$1"
 export FILTERS=${FILTERS:-$DS_FILTER}            # eq; YFCC: lt (5) or gt (6)
 [ -n "$DS_SIMC" ] && export SIM_C=${SIM_C:-$DS_SIMC}
+[ -n "$DS_VBK100" ] && export VBASE_K100=${VBASE_K100:-$DS_VBK100}   # 7, 8: VBASE at k = 100 over all five ef
 RES=results/$DS; W=work/$DS
 mkdir -p "$RES/logs" "$W"
 exec 9> "$W/.lock"
