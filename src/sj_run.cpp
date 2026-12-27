@@ -158,7 +158,8 @@ int main(int argc, char** argv) {
         const size_t k = (size_t)kd;
         std::vector<uint32_t> W(n * k); std::vector<uint32_t> WN(n, 0);
         for (const std::string& filt : filters) {
-        const bool eq = filt == "eq", lt = filt == "lt";
+        const bool eq = filt == "eq";
+        const sj::NumFilter nf = sj::parse_num_filter(filt);
         size_t gn, gk, gn2, gk2;
         std::vector<int> GI = sj::read_vecs<int>(data + "/gt/" + filt + ".ivecs", &gn, &gk);
         std::vector<float> GD = sj::read_vecs<float>(data + "/gt/" + filt + ".fvecs", &gn2, &gk2);
@@ -285,7 +286,7 @@ int main(int argc, char** argv) {
                     for (size_t oi = 0; oi < NP; oi++) {
                         const uint32_t x = (uint32_t)order[oi];
                         const float* q = X + (size_t)x * d;
-                        const int rc = num ? probe(x, q, sj::KeepNum{val.data(), valx[x], self ? x : UINT32_MAX, lt})
+                        const int rc = num ? probe(x, q, sj::KeepNum{val.data(), valx[x], self ? x : UINT32_MAX, nf})
                                            : probe(x, q, Keep{lab.data(), labx[x], self ? x : UINT32_MAX, eq});
                         if (rc) return rc;
                     }
@@ -303,7 +304,7 @@ int main(int argc, char** argv) {
                         size_t h = 0, hid = 0;
                         for (uint32_t i = 0; i < WN[x]; i++) {
                             const uint32_t y = W[(size_t)x * k + i];
-                            const bool ok = y < ny && (num ? (lt ? val[y] > valx[x] : val[y] < valx[x])
+                            const bool ok = y < ny && (num ? sj::num_pass(nf, val[y], valx[x])
                                                            : ((lab[y] == labx[x]) == eq));
                             const bool pass = ok && !(self && y == x);
                             if (!pass) { viol++; continue; }

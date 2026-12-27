@@ -6,7 +6,8 @@
  *   eq       the 100 nearest y with attr[y] == attr[x]
  *   neq      the 100 nearest y with attr[y] != attr[x]
  * Numeric attributes (ATTR / YATTR ending in .f32): the lists are knn100, lt
- * (100 nearest y with a(x) < a(y)) and gt (100 nearest y with a(x) > a(y)).
+ * (100 nearest y with a(x) < a(y)) and gt (100 nearest y with a(x) > a(y)); with env
+ * FILTERS=near<c> instead knn100 and near<c> (100 nearest y with |a(y) - a(x)| < c).
  * Each list is written as .ivecs (ids, nearest first; ties by id) and .fvecs
  * (squared L2), plus knn100.graph in the efanna format GitHub NSG reads
  * (per node: uint32 K, then K uint32 ids).
@@ -49,6 +50,11 @@ struct ClsLab {                  // 1 = eq, 2 = neq
 struct ClsNum {                  // 1 = lt (a(x) < a(y)), 2 = gt (a(x) > a(y)), 0 = equal values
     const float* vx; const float* v;
     inline int operator()(size_t i, size_t y) const { return v[y] > vx[i] ? 1 : v[y] < vx[i] ? 2 : 0; }
+};
+
+struct ClsNear {                 // 1 = |a(y) - a(x)| < c, 0 = not
+    const float* vx; const float* v; sj::NumFilter nf;
+    inline int operator()(size_t i, size_t y) const { return sj::num_pass(nf, v[y], vx[i]) ? 1 : 0; }
 };
 
 struct Heaps {                   // fixed-size max-heaps, one per (row, list)
@@ -107,13 +113,18 @@ int main(int argc, char** argv) {
     const bool num = ax.num;
     const ClsLab clab{ax.lab.data(), a.lab.data()};
     const ClsNum cnum{ax.val.data(), a.val.data()};
-    auto cls = [&](size_t i, size_t y) { return num ? cnum(i, y) : clab(i, y); };
-    const size_t L = 3;                         // knn100, eq, neq  (numeric: knn100, lt, gt)
-    const char* names[L] = {"knn100", num ? "lt" : "eq", num ? "gt" : "neq"};
+    const sj::NumFilter nearf = num ? sj::near_filter_from_env() : sj::NumFilter{};
+    const bool near = nearf.kind == 3;
+    const std::string nearname = near ? sj::near_name_from_env() : "";
+    const ClsNear cnear{ax.val.data(), a.val.data(), nearf};
+    auto cls = [&](size_t i, size_t y) { return near ? cnear(i, y) : num ? cnum(i, y) : clab(i, y); };
+    const size_t L = near ? 2 : 3;              // knn100, eq, neq  (numeric: knn100, lt, gt; near: knn100, near<c>)
+    const std::string names[3] = {"knn100", near ? nearname : num ? "lt" : "eq", num ? "gt" : "neq"};
     hnswlib::L2Space sp(d);
     auto fn = sp.get_dist_func(); void* prm = sp.get_dist_func_param();
-    printf("[%.1f s] %s: %zu probes x %zu data, d=%zu, K=%zu (candidates %zu), lists %s/%s/%s, %d threads\n",
-           bench::elapsed() - t0, self ? "self-join" : "two-set join", n, ny, d, K, KC, names[0], names[1], names[2],
+    printf("[%.1f s] %s: %zu probes x %zu data, d=%zu, K=%zu (candidates %zu), lists %s/%s%s%s, %d threads\n",
+           bench::elapsed() - t0, self ? "self-join" : "two-set join", n, ny, d, K, KC, names[0].c_str(), names[1].c_str(),
+           L > 2 ? "/" : "", L > 2 ? names[2].c_str() : "",
            omp_get_max_threads());
 
     auto norms = [&](const float* A, size_t m) {
@@ -142,7 +153,7 @@ int main(int argc, char** argv) {
                 const size_t i = q0 + r;
                 const float ni = nrm[i];
                 const float* ip = IP.data() + r * nb;
-                float thr[L];
+                float thr[3];
                 for (size_t l = 0; l < L; l++) thr[l] = H.thr(r, l);
                 for (size_t j = 0; j < nb; j++) {
                     const size_t y = y0 + j;
@@ -155,7 +166,7 @@ int main(int argc, char** argv) {
                 }
             }
             };
-            if (num) scan(cnum); else scan(clab);
+            if (near) scan(cnear); else if (num) scan(cnum); else scan(clab);
         }
         // re-score the candidates with L2Sqr, keep the best K by (distance, id)
 #pragma omp parallel for schedule(static) reduction(+ : short_lists)
@@ -184,7 +195,7 @@ int main(int argc, char** argv) {
     for (size_t l = 0; l < L; l++) {
         sj::write_vecs(out + "/" + names[l] + ".ivecs", OI.data() + l * n * K, n, K);
         sj::write_vecs(out + "/" + names[l] + ".fvecs", OD.data() + l * n * K, n, K);
-        printf("wrote %s/%s.{ivecs,fvecs}\n", out.c_str(), names[l]);
+        printf("wrote %s/%s.{ivecs,fvecs}\n", out.c_str(), names[l].c_str());
     }
     if (self) {   // efanna kNN graph for GitHub NSG
         std::string p = out + "/knn100.graph";

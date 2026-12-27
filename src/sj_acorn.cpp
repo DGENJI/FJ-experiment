@@ -25,7 +25,9 @@
  * Numeric attributes (ATTR / YATTR ending in .f32; filters lt: a(x) < a(y), gt:
  * a(x) > a(y)): the probes run in increasing a(x), and ONE filter row is updated
  * incrementally inside the timed loop (lt: clear the y with a(y) <= a(x); gt: set
- * the y with a(y) < a(x)), n updates over the whole join. ACORN has no state
+ * the y with a(y) < a(x); near<c>: a window over the y sorted by a(y) -- the y with
+ * |a(y) - a(x)| < c are one contiguous run, which only moves right as a(x) grows: clear
+ * its left end, set its right end), at most 2n updates over the whole join. ACORN has no state
  * across queries, so the probe order does not change its results.
  *
  * Distances = ACORN's own counter (stats.n3) + 1 for the entry point. ACORN puts
@@ -170,7 +172,9 @@ int main(int argc, char** argv) {
     std::unique_ptr<faiss::DistanceComputer> dis(flat->get_distance_computer());
     for (const std::string& filt : filters) {
         if (!sj::filter_ok(ax, filt)) { fprintf(stderr, "filter %s does not apply to these attributes\n", filt.c_str()); return 2; }
-        const bool eq = filt == "eq", lt = filt == "lt";
+        const bool eq = filt == "eq";
+        const sj::NumFilter nf = sj::parse_num_filter(filt);
+        const bool lt = nf.kind == 1, near = nf.kind == 3;
         std::vector<std::vector<char>> rows(code.size(), std::vector<char>(n, eq ? 0 : 1));   // one filter row per label
         for (size_t y = 0; y < lc.size(); y++) rows[lc[y]][y] = eq ? 1 : 0;
         // numeric: probes in increasing a(x) (ties by id), data ids in increasing a(y)
@@ -195,7 +199,7 @@ int main(int argc, char** argv) {
                 const size_t ef = std::max((size_t)efd, k);
                 if (done.count(filt + "," + std::to_string(k) + "," + meth + "," + std::to_string(ef))) continue;
                 index.acorn.efSearch = (int)ef;
-                size_t ndis = 0, dropped = 0, yp = 0;
+                size_t ndis = 0, dropped = 0, yp = 0, lo = 0, hi = 0;   // lo, hi: near's window [lo, hi) of ysort
                 if (num) std::fill(nrow.begin(), nrow.end(), lt ? 1 : 0);
                 double ts = bench::elapsed();
                 for (size_t oi = 0; oi < NP; oi++) {
@@ -203,7 +207,13 @@ int main(int argc, char** argv) {
                     char* row;
                     if (num) {
                         const float a = valx[x];
-                        if (lt) while (yp < n && val[ysort[yp]] <= a) nrow[ysort[yp++]] = 0;   // keep a(y) > a(x)
+                        if (near) {   // keep |a(y) - a(x)| < c
+                            auto pass = [&](size_t j) { return sj::num_pass(nf, val[ysort[j]], a); };
+                            while (lo < hi && !pass(lo)) nrow[ysort[lo++]] = 0;           // left end drops out
+                            if (lo == hi) while (hi < n && val[ysort[hi]] < a && !pass(hi)) lo = ++hi;   // skip below the window
+                            while (hi < n && pass(hi)) nrow[ysort[hi++]] = 1;             // right end comes in
+                        }
+                        else if (lt) while (yp < n && val[ysort[yp]] <= a) nrow[ysort[yp++]] = 0;   // keep a(y) > a(x)
                         else    while (yp < n && val[ysort[yp]] < a) nrow[ysort[yp++]] = 1;    // keep a(y) < a(x)
                         row = nrow.data();
                     } else row = rows[lcx[x]].data();

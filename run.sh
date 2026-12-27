@@ -8,11 +8,15 @@
 #   ./run.sh 6      # the same with a(x) > a(y)
 #   ./run.sh 7      # GloVe1.2M ANGULAR (unit-length vectors), uniform labels C = 5, 10, 20
 #   ./run.sh 8      # SIFT1M, uniform labels C = 5, 10, 20 (the local SIFT1M study, exactly)
+#   ./run.sh 9      # DEEP X ⋈ Y, only the label set C = 20 (dataset 4 = C = 5, 10, 20)
+#   ./run.sh 10     # YFCC X ⋈ Y, filter |a(y) - a(x)| < c, c = 0.3 and 0.5
+#   ./run.sh 11     # Text-to-Image X ⋈ Y (two 1,000,000 x 200 slices, inner product), C = 5, 10, 20
 # Steps: build -> fetch + verify vectors -> ground truth, HNSW + phi-MST, NSG,
 # phi-AMST, Kruskal tree, ACORN-1 index -> the searches (eq; k x method x ef).
 # DEEP is a two-set join (probes X, data Y; trees over X, search graphs over Y). It runs
 # these steps once per label set (C = 5, 10, 15), the label sets in parallel, and its
 # searches share one pool of JOBS processes. 7 and 8 do the same per C = 5, 10, 20 (self-joins).
+# 10 runs one experiment per c with the filter near<c> (|a(y) - a(x)| < c; similar = the same c).
 # YFCC (5, 6) is a two-set join with a numeric attribute; "same label" becomes |a - b| < c
 # in the trees, for c = 0.1 and 0.2 (env SIM_C), and both c run in the same experiment.
 # Re-running resumes: vectors, prepared data and result rows that exist are kept.
@@ -22,7 +26,7 @@
 #      DATA_SRC (dir or user@host:/dir that already holds the vectors).
 set -euo pipefail
 cd "$(dirname "$0")"
-[ $# -eq 1 ] || { sed -n '2,10p' "$0"; exit 2; }
+[ $# -eq 1 ] || { sed -n '2,13p' "$0"; exit 2; }
 source scripts/datasets.sh
 ds_select "$1"
 export FILTERS=${FILTERS:-$DS_FILTER}            # eq; YFCC: lt (5) or gt (6)
@@ -52,10 +56,14 @@ sub_of() { [ "$2" = . ] && echo "$1" || echo "$1/$2"; }   # DIR SUB -> folder of
 TH=${THREADS:-$(nproc --all)}
 pids=(); fail=0
 yargs() { [ -n "$YBASE" ] && echo "$YBASE $1"; true; }   # YATTR -> the two-set-join arguments
+setenv() {   # FILTER of a label set -> its FILTERS (and SIM_C for near<c>) for the commands that follow
+  local f=$1
+  if [ -z "$f" ]; then echo "FILTERS=$FILTERS"; elif [[ $f == near* ]]; then echo "FILTERS=$f SIM_C=${f#near}"; else echo "FILTERS=$f"; fi
+}
 for s in "${SETS[@]}"; do
-  read -r name attr _ sub yattr _ <<< "$s"
+  read -r name attr _ sub yattr _ filt <<< "$s"
   mkdir -p "$(sub_of "$RES" "$sub")/logs"
-  THREADS=$(( TH / NS > 1 ? TH / NS : 1 )) scripts/prepare.sh "$name" "$BASE" "$attr" "$(sub_of "$W" "$sub")" "$(sub_of "$RES" "$sub")/logs" $(yargs "${yattr:-}") & pids+=($!)
+  env $(setenv "${filt:-}") THREADS=$(( TH / NS > 1 ? TH / NS : 1 )) scripts/prepare.sh "$name" "$BASE" "$attr" "$(sub_of "$W" "$sub")" "$(sub_of "$RES" "$sub")/logs" $(yargs "${yattr:-}") & pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 [ $fail = 0 ] || { echo "preparation FAILED (see the messages above)"; exit 1; }
@@ -64,8 +72,8 @@ for p in "${pids[@]}"; do wait "$p" || fail=1; done
 [ "$NS" -gt 1 ] && export SHARED_POOL=$W/.pool
 pids=()
 for s in "${SETS[@]}"; do
-  read -r name attr _ sub yattr _ <<< "$s"
-  scripts/experiments.sh "$name" "$BASE" "$attr" "$(sub_of "$W" "$sub")" "$(sub_of "$RES" "$sub")" $(yargs "${yattr:-}") & pids+=($!)
+  read -r name attr _ sub yattr _ filt <<< "$s"
+  env $(setenv "${filt:-}") scripts/experiments.sh "$name" "$BASE" "$attr" "$(sub_of "$W" "$sub")" "$(sub_of "$RES" "$sub")" $(yargs "${yattr:-}") & pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 echo "finished=$(date '+%F %T')" >> "$RES/env.txt"

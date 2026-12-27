@@ -66,15 +66,19 @@
  *             edges to neighbours whose value is not similar
  *   y0        forced children by selectivity:  lt  |{y : a(y) > a(r)}| / ny
  *                                              gt  |{y : a(y) < a(r)}| / ny
+ *                                              near<c>  |{y : |a(y) - a(r)| < c}| / ny
  * phi = all candidates (the analogue of "number of distinct labels": the values are
  * continuous); env PHI overrides. c: env SIM_C (list, default 0.1,0.2).
  *   -> trees/phimst_hnsw_{lt,gt}_c<c>.tree, trees/phiamst_nsg_{lt,gt}_c<c>.tree
+ * Filter near<c> (env FILTERS=near<c>): the trees are built for that filter only, and
+ * SIM_C defaults to the same c (the filter defines "similar").
+ *   -> trees/phimst_hnsw_near<c>_c<c>.tree, trees/phiamst_nsg_near<c>_c<c>.tree
  *
  *   sj_build hnsw BASE WORK ATTR.ivecs [YBASE YATTR]
  *   sj_build nsg  BASE WORK ATTR.ivecs [YBASE YATTR]
  *   sj_build kruskal BASE WORK ATTR.ivecs [YBASE YATTR]
  *   env: M (32) EFC (200) Y0_EF (200) Y0_K (100) Y0_FORCE (10) PHI (#labels; numeric: all)
- *        SIM_C (numeric only; 0.1,0.2)
+ *        SIM_C (numeric only; 0.1,0.2; near<c>: c)  FILTERS (numeric: near<c> selects that filter)
  */
 #include <sys/stat.h>
 
@@ -232,6 +236,7 @@ int main(int argc, char** argv) {
     std::map<int, size_t> cntx, cnt;                  // cnt: data-side label counts (selectivity)
     std::vector<float> vsorted;                       // numeric: data-side values, sorted
     std::vector<std::string> cnames; std::vector<float> cs;   // numeric: the c values (as given, and parsed)
+    const std::string nearname = num ? sj::near_name_from_env() : "";   // numeric filter near<c>, if selected
     size_t PHI;
     if (!num) {
         for (int a : lab) cntx[a]++;
@@ -243,7 +248,7 @@ int main(int argc, char** argv) {
                self ? "" : ("; Y " + std::to_string(ny) + " rows").c_str());
     } else {
         vsorted = adata.val; std::sort(vsorted.begin(), vsorted.end());
-        {   std::string e = sj::envstr("SIM_C", "0.1,0.2"), t; std::stringstream ss(e);
+        {   std::string e = sj::envstr("SIM_C", nearname.empty() ? "0.1,0.2" : nearname.substr(4).c_str()), t; std::stringstream ss(e);
             while (std::getline(ss, t, ',')) if (!t.empty()) { cnames.push_back(t); cs.push_back(std::stof(t)); } }
         PHI = (size_t)sj::envlist("PHI", {1e9})[0];
         std::string cl; for (auto& c : cnames) cl += (cl.empty() ? "" : ",") + c;
@@ -254,7 +259,9 @@ int main(int argc, char** argv) {
                self ? "" : ("; Y " + std::to_string(ny) + " rows").c_str());
     }
     const std::string phis = PHI >= 1000000000 ? "all" : std::to_string(PHI);
-    const std::vector<std::string> filters = num ? std::vector<std::string>{"lt", "gt"} : std::vector<std::string>{"eq", "neq"};
+    const std::vector<std::string> filters = !num ? std::vector<std::string>{"eq", "neq"}
+                                           : !nearname.empty() ? std::vector<std::string>{nearname}
+                                           : std::vector<std::string>{"lt", "gt"};
     // tree variants: one per c (numeric) or a single one (labels); suffix of the tree file
     const size_t NV = num ? cs.size() : 1;
     auto vsuf = [&](size_t v) { return num ? "_c" + cnames[v] : std::string(); };
@@ -270,11 +277,17 @@ int main(int argc, char** argv) {
             auto what = [&](uint32_t r) { return "label " + std::to_string(lab[r]); };
             return forced_children(cand, sel, what, filt, Y0_FORCE, tag.c_str());
         }
-        const bool lt = filt == "lt";
+        const sj::NumFilter nf = sj::parse_num_filter(filt);
         auto sel = [&](uint32_t r) {
             const float a = ax.val[r];
-            size_t m = lt ? (size_t)(vsorted.end() - std::upper_bound(vsorted.begin(), vsorted.end(), a))
-                          : (size_t)(std::lower_bound(vsorted.begin(), vsorted.end(), a) - vsorted.begin());
+            size_t m;
+            if (nf.kind == 1) m = (size_t)(vsorted.end() - std::upper_bound(vsorted.begin(), vsorted.end(), a));
+            else if (nf.kind == 2) m = (size_t)(std::lower_bound(vsorted.begin(), vsorted.end(), a) - vsorted.begin());
+            else {   // near<c>: the passing values are one contiguous run of vsorted
+                auto lo = std::partition_point(vsorted.begin(), vsorted.end(), [&](float v) { return v < a && !sj::num_pass(nf, v, a); });
+                auto hi = std::partition_point(lo, vsorted.end(), [&](float v) { return !(v > a && !sj::num_pass(nf, v, a)); });
+                m = (size_t)(hi - lo);
+            }
             return (double)m / ny;
         };
         auto what = [&](uint32_t r) { char b[48]; snprintf(b, sizeof(b), "a %.4f", ax.val[r]); return std::string(b); };

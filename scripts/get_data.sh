@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fetch the base vectors of one dataset into data/vectors/ and verify them
 # byte-for-byte (md5) against the files the experiments were designed on.
-#   scripts/get_data.sh 1|2|3|4|5|6|7|8
+#   scripts/get_data.sh 1|2|3|4|5|6|7|8|9|10|11
 # Sources (all verified to reproduce the exact bytes):
 #   SIFT, GIST  texmex corpus  ftp://ftp.irisa.fr/local/texmex/corpus/{sift,gist}.tar.gz
 #   GloVe       http://downloads.cs.stanford.edu/nlp/data/glove.twitter.27B.zip
@@ -18,6 +18,11 @@
 #               range request (384 MB of the 1.9 GB file), split into X and Y like DEEP and
 #               converted to float32 fvecs (datasets 5 and 6 share the files):
 #               https://dl.fbaipublicfiles.com/billion-scale-ann-benchmarks/yfcc100M/base.10M.u8bin
+#   T2I (11)    the first 2,000,000 rows of Yandex Text-to-Image-1B base.10M.fbin (200-d,
+#               inner product), HTTP range request (1.6 GB), md5-checked, then converted by
+#               scripts/t2i_to_fvecs.py (X: unit length + 0; Y: + sqrt(M^2 - |y|^2), so that
+#               squared L2 ranks exactly like inner product):
+#               https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I/base.10M.fbin
 # If you already have the file, point DATA_SRC at the directory holding it
 # (local path, or user@host:/path for rsync) and nothing is downloaded.
 set -euo pipefail
@@ -28,7 +33,7 @@ mkdir -p data/vectors
 OUT=data/vectors/$DS_FILE
 check() { [ "$(md5sum "$1" | cut -d' ' -f1)" = "$2" ]; }
 
-while read -r _ attr md5 _ yattr ymd5; do
+while read -r _ attr md5 _ yattr ymd5 _; do
   check "$attr" "$md5" || { echo "$attr: md5 mismatch"; exit 1; }
   [ -z "${yattr:-}" ] || check "$yattr" "$ymd5" || { echo "$yattr: md5 mismatch"; exit 1; }
 done < <(ds_labels)
@@ -83,6 +88,16 @@ shutil.copyfileobj(zipfile.ZipFile(sys.argv[1]).open(sys.argv[2]), sys.stdout.bu
       echo "deep2m.fbin: md5 OK, converting"
       $PY scripts/fbin_to_fvecs.py "$TMP/deep2m.fbin" "$OUT" 0 1000000
       $PY scripts/fbin_to_fvecs.py "$TMP/deep2m.fbin" "$YOUT" 1000000 1000000 ;;
+    t2i)
+      # header (8 bytes) + 2,000,000 x 200 float32; md5-checked before use
+      PART_MD5=7e9f2bfb28b532b969ab7d04f50fe1a4
+      URL=https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I/base.10M.fbin
+      if [ -f "$TMP/t2i2m.fbin" ] && check "$TMP/t2i2m.fbin" $PART_MD5; then echo "t2i2m.fbin: already downloaded"
+      else echo "downloading the first 2M rows of $URL (1.6 GB)"
+        curl -fL --retry 5 --progress-bar -r 0-1600000007 -o "$TMP/t2i2m.fbin" "$URL"; fi
+      check "$TMP/t2i2m.fbin" $PART_MD5 || { echo "t2i2m.fbin: md5 MISMATCH (expected $PART_MD5), deleted; run again"; rm -f "$TMP/t2i2m.fbin"; exit 1; }
+      echo "t2i2m.fbin: md5 OK, converting (inner product -> squared L2)"
+      $PY scripts/t2i_to_fvecs.py "$TMP/t2i2m.fbin" "$OUT" "$YOUT" 1000000 ;;
     yfcc_*)
       # header (8 bytes) + 2,000,000 x 192 uint8; md5-checked before use
       PART_MD5=e2cc256c03563b769ea4d712f41864ad

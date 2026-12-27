@@ -1,26 +1,33 @@
-# Filtered join experiments (VecBench label datasets; DEEP X ⋈ Y; YFCC X ⋈ Y with a numeric attribute; GloVe angular and SIFT with uniform labels)
+# Filtered join experiments (VecBench label datasets; DEEP, YFCC and Text-to-Image X ⋈ Y; GloVe angular and SIFT with uniform labels)
 
 Datasets 1–3 are self-joins: X is joined with itself (Y = X). For every x, the task is to find
 the k nearest y ≠ x whose label passes the filter. The labels are VecBench's `equal` attribute,
 500 values drawn from Zipf(s = 1.2), so the selectivity varies from probe to probe.
 
 Dataset 4 (DEEP) is a join of two different sets: X and Y are two disjoint 1M slices of
-DEEP10M, each with its own uniform labels (C = 5, 10, 15). For every x in X, the task is to find
+DEEP10M, each with its own uniform labels (C = 5, 10, 20; dataset 9 runs only C = 20, for
+servers that already ran the earlier C = 5, 10, 15). For every x in X, the task is to find
 the k nearest y in Y with label(y) = label(x).
 
 ```bash
 ./run.sh 1      # SIFT1M     1,000,000 x 128
 ./run.sh 2      # GIST1M     1,000,000 x 960
 ./run.sh 3      # GloVe1.2M  1,193,514 x 200
-./run.sh 4      # DEEP       X ⋈ Y, 1,000,000 x 96 each (rows 0–1M and 1M–2M of DEEP10M), C = 5, 10, 15
+./run.sh 4      # DEEP       X ⋈ Y, 1,000,000 x 96 each (rows 0–1M and 1M–2M of DEEP10M), C = 5, 10, 20
 ./run.sh 5      # YFCC       X ⋈ Y, 1,000,000 x 192 each (rows 0–1M and 1M–2M of YFCC-10M), numeric attribute, a(x) < a(y)
 ./run.sh 6      # YFCC       the same, a(x) > a(y)
 ./run.sh 7      # GloVe1.2M  ANGULAR: unit-length vectors, uniform labels C = 5, 10, 20, self-join
 ./run.sh 8      # SIFT1M     uniform labels C = 5, 10, 20, self-join (the local SIFT1M study, exactly)
+./run.sh 9      # DEEP       X ⋈ Y, only the label set C = 20
+./run.sh 10     # YFCC       X ⋈ Y, filter |a(y) − a(x)| < c, c = 0.3 and 0.5
+./run.sh 11     # T2I        X ⋈ Y, 1,000,000 x 200 each (rows 0–1M and 1M–2M of Text-to-Image-10M), inner product, C = 5, 10, 20
 ```
 
 Datasets 5 and 6 (YFCC) join two different sets with a **numeric** attribute instead of a label;
 see *YFCC: numeric attribute* below.
+
+Dataset 10 uses YFCC's numeric attribute with the filter |a(y) − a(x)| < c; dataset 11 is a
+two-set join with inner-product distance; see the sections below.
 
 Datasets 7 and 8 are self-joins with the uniform labels of the SIFT1M / GloVe1.2M study
 (C = 5, 10, 20, one complete experiment per C); see *GloVe angular and SIFT uniform* below.
@@ -30,7 +37,8 @@ run all searches. Re-running the same command resumes where it stopped: vectors,
 and result rows that already exist are kept (see *Updating*). Results go to
 `results/<dataset>/`; intermediate data goes to `work/<dataset>/`. DEEP is three complete
 experiments, one per label set: `results/deep/C5/`, `C10/`, `C15/` (and `work/deep/C<c>/`);
-7 and 8 likewise: `results/glove_angular/C5/`, `C10/`, `C20/` and `results/sift_uniform/C<c>/`.
+7, 8 and 11 likewise: `results/glove_angular/C5/`, `C10/`, `C20/`, `results/sift_uniform/C<c>/`,
+`results/t2i/C<c>/`; 9 adds `results/deep/C20/`; 10 writes `results/yfcc_near/c0.3/` and `c0.5/`.
 
 ## Requirements
 
@@ -54,6 +62,8 @@ checks their md5 against the exact files these experiments were designed on:
 | 3 | GloVe | `http://downloads.cs.stanford.edu/nlp/data/glove.twitter.27B.zip`, 200-d file → fvecs (zip md5 `2d4ef08e896a46cd1bacedd0be5d0e75`) | `7cca61133aad78c43aa92d9990c16c72` |
 | 7 | GloVe angular | dataset 3's file with every vector scaled to unit length (`scripts/normalize_fvecs.py`, pure Python, deterministic; reuses `data/vectors/glove1.2m_base.fvecs` when dataset 3 ran on that server) | `10965b0404f91c005d1129a7303c0602` |
 | 8 | SIFT uniform | dataset 1's file (shared) | `469e2c5345fa5c655db16305970e0b42` |
+| 11 | T2I | first 2,000,000 rows of `https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I/base.10M.fbin` (200-d, inner product; HTTP range request, 1.6 GB; md5 of that part `7e9f2bfb28b532b969ab7d04f50fe1a4`), split into X and Y like DEEP, converted by `scripts/t2i_to_fvecs.py` (see below) → two 201-d fvecs | X `6a0e62b84c87c500a83a7c1afdb22ac6`, Y `c3154559ada0f3ca16367e74d2b2c7c5` |
+| 10 | YFCC | the files of datasets 5 and 6 | as 5, 6 |
 | 5, 6 | YFCC | first 2,000,000 rows of Big-ANN `https://dl.fbaipublicfiles.com/billion-scale-ann-benchmarks/yfcc100M/base.10M.u8bin` (192-d uint8 CLIP; HTTP range request, 384 MB; md5 of that part `e2cc256c03563b769ea4d712f41864ad`), split into X and Y like DEEP → two float32 fvecs | X `88dba620d0da7926b00bb9d52c225da4`, Y `80036c5b694ebab33f43e352b97ed668` |
 | 4 | DEEP | first 2,000,000 rows of `https://storage.yandexcloud.net/yandex-research/ann-datasets/DEEP/base.10M.fbin` (HTTP range request, 768 MB; md5 of that part `de06aa0e8506d696b07eb6d5fa943e0d`), split into X = rows 0–999,999 and Y = rows 1,000,000–1,999,999 → two fvecs | X `c92533883bdb0a52b54272b23806bae5`, Y `d142e551372088030eec0c4611273e1b` |
 
@@ -62,7 +72,7 @@ instead of downloaded. The attributes are in the repository, in `data/attr/<data
 (int32 count, then one int32 label per row). They are VecBench's own columns, unchanged:
 SIFT and GIST share the same column, and all 500 labels occur in each dataset.
 DEEP instead has uniform labels, as in the SIFT1M / GloVe1.2M study, drawn separately for X
-and Y: for C = 5, 10, 15, every row gets a label drawn uniformly from 1..C
+and Y: for C = 5, 10, 20 (and the earlier 15), every row gets a label drawn uniformly from 1..C
 (`scripts/gen_labels.py`, numpy `default_rng(SEED_BASE + C)`, X: SEED_BASE = 20261217,
 Y: 20262217), so the eq selectivity is about 1/C for every probe. The files are
 `data/attr/deep_x_C<c>.ivecs` and `deep_y_C<c>.ivecs`; their md5 values are in
@@ -83,6 +93,29 @@ uniform-label study on the servers, so that every dataset runs with the same cod
 - Difference from the study's own runs: the y0 rule below (the study let Kruskal pick y0's
   children). With uniform labels every candidate has the same selectivity, so y0's forced
   children are simply its 10 nearest points; it changes about 10 of the 1M tree edges.
+
+**YFCC with |a(y) − a(x)| < c (dataset 10).** The same X, Y and values as datasets 5 and 6, but
+the join condition is |a(y) − a(x)| < c (filter `near<c>`, compared in float), for c = 0.3 and
+c = 0.5: one complete experiment each (`results/yfcc_near/c0.3/`, `c0.5/`; dataset names
+`yfcc_near_c0.3`, `yfcc_near_c0.5`). The trees use the same c as "similar", so the reuse methods
+run once (`hnsw_reuse_c0.3`, `nsg_reuse_c0.3`). Selectivity on the 1M sets: c = 0.3 averages 20%
+(median 22%, 4% of probes below 1%), c = 0.5 averages 32% (median 36%). y0's forced children
+have the highest |{y : |a(y) − a(r)| < c}|. The original ACORN-1 gets one filter row that slides
+over the y sorted by value: the passing y are one contiguous run that only moves right as a(x)
+grows, so at most 2n updates over the whole join, inside the timed loop.
+
+**Text-to-Image (dataset 11).** X and Y are rows 0–999,999 and 1,000,000–1,999,999 of Yandex
+Text-to-Image-10M (200-d image embeddings), with DEEP's uniform label files (C = 5, 10, 20; labels
+do not depend on the vectors). Distance is the inner product (larger = nearer). It is reduced
+exactly to squared L2, so every program keeps using L2 unchanged:
+
+- probes x' = (x / |x|, 0): scaling a probe does not change its inner-product ranking;
+- data y' = (y, √(M² − |y|²)) with M = max |y| over Y (0.993), so every |y'| = M;
+- then |x' − y'|² = 1 + M² − 2⟨x, y⟩ / |x|: the nearest in L2 are exactly the largest inner products.
+
+The join trees over X therefore use the angle between probes, which is what decides whether two
+probes share inner-product neighbours. On a check of 500 probes, the ground truth equals the exact
+inner-product top-100 computed from the original vectors (no differences).
 
 **DEEP as a two-set join.** X holds the probes and Y the data. The search structures are built
 over Y: HNSW, NSG (from Y's exact 100-NN graph) and the ACORN-1 index. The join trees are built
@@ -198,7 +231,8 @@ filter and d(x, y) ≤ the exact k-th distance. `recall_id` is the plain id over
 
 ```
 results/<dataset>/            DEEP: results/deep/C<c>/ per label set (dataset name deep_C<c>); YFCC: results/yfcc_lt/, results/yfcc_gt/;
-                              7: results/glove_angular/C<c>/ (glove_ang_C<c>); 8: results/sift_uniform/C<c>/ (sift_C<c>)
+                              7: results/glove_angular/C<c>/ (glove_ang_C<c>); 8: results/sift_uniform/C<c>/ (sift_C<c>);
+                              10: results/yfcc_near/c<c>/ (yfcc_near_c<c>); 11: results/t2i/C<c>/ (t2i_C<c>)
   selfjoin_<dataset>.csv     all rows (merged when the run finishes)
   raw/<filter>_k<k>_<method>_ef<ef>.csv   one file per unit
   logs/run.log               overall progress
@@ -234,7 +268,7 @@ single-threaded process, roughly most expensive first. `JOBS` is capped at the n
 and so that the processes fit in 90% of RAM; the effective value is printed and written to
 `env.txt` (one block per start).
 
-DEEP (`./run.sh 4`), 7 and 8 run their three label sets at the same time; their 3 × 81 units (7, 8: 3 × 84) share one
+DEEP (`./run.sh 4`), 7, 8, 10 and 11 run their label sets (or c values) at the same time; their 3 × 81 units (7, 8: 3 × 84) share one
 pool of `JOBS` processes. That pool counts all of your `sj_run` / `sj_acorn` processes on the
 machine, so searches of another dataset running there take slots from it too.
 

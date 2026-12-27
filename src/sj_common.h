@@ -13,6 +13,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,7 @@
 #include <numeric>
 #include <queue>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -51,6 +53,7 @@ inline std::string envstr(const char* k, const char* def) {
 // Numeric values: a file ending in ".f32" -- int32 count, then one float32 per row.
 // Filters: labels  eq  label(y) == label(x)    neq  label(y) != label(x)
 //          numeric lt  a(x) < a(y)             gt   a(x) > a(y)
+//                  near<c>  |a(y) - a(x)| < c   (e.g. near0.3; the comparison is done in float)
 // (x = the probe, y = the data point.)
 struct Attr {
     bool num = false;
@@ -73,14 +76,40 @@ inline Attr read_attr(const char* path) {
     fclose(f);
     return a;
 }
-inline bool filter_ok(const Attr& a, const std::string& f) {
-    return a.num ? (f == "lt" || f == "gt") : (f == "eq" || f == "neq");
+// numeric filter: kind 1 = lt, 2 = gt, 3 = near<c>; kind 0 = not a numeric filter
+struct NumFilter { int kind = 0; float c = 0.f; };
+inline NumFilter parse_num_filter(const std::string& f) {
+    NumFilter r;
+    if (f == "lt") r.kind = 1;
+    else if (f == "gt") r.kind = 2;
+    else if (f.size() > 4 && f.compare(0, 4, "near") == 0) {
+        char* e = nullptr; const double c = strtod(f.c_str() + 4, &e);
+        if (e && *e == 0 && c > 0) { r.kind = 3; r.c = (float)c; }
+    }
+    return r;
 }
-// numeric filter predicate: lt keeps a(y) > a(x), gt keeps a(y) < a(x)
-// (x = UINT32_MAX in a two-set join: nothing excluded)
+// does data value ay pass for probe value ax
+inline bool num_pass(const NumFilter& nf, float ay, float ax) {
+    return nf.kind == 1 ? ay > ax : nf.kind == 2 ? ay < ax : std::fabs(ay - ax) < nf.c;
+}
+inline bool filter_ok(const Attr& a, const std::string& f) {
+    return a.num ? parse_num_filter(f).kind > 0 : (f == "eq" || f == "neq");
+}
+// the near<c> filter named in env FILTERS, if any (kind 0 = none)
+inline NumFilter near_filter_from_env() {
+    std::string e = envstr("FILTERS", ""), t; std::stringstream ss(e);
+    while (std::getline(ss, t, ',')) { NumFilter nf = parse_num_filter(t); if (nf.kind == 3) return nf; }
+    return NumFilter{};
+}
+inline std::string near_name_from_env() {
+    std::string e = envstr("FILTERS", ""), t; std::stringstream ss(e);
+    while (std::getline(ss, t, ',')) if (parse_num_filter(t).kind == 3) return t;
+    return "";
+}
+// numeric filter predicate (x = UINT32_MAX in a two-set join: nothing excluded)
 struct KeepNum {
-    const float* a; float ax; uint32_t x; bool lt;
-    inline bool operator()(unsigned int y) const { return (lt ? a[y] > ax : a[y] < ax) && y != x; }
+    const float* a; float ax; uint32_t x; NumFilter nf;
+    inline bool operator()(unsigned int y) const { return num_pass(nf, a[y], ax) && y != x; }
 };
 
 // row-major n x k matrix as .ivecs / .fvecs (each row: int32 k, then k values)
