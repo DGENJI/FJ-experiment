@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Scale every vector of an .fvecs file to unit length (squared L2 on unit vectors
 ranks neighbours exactly like cosine / angular distance: |x-y|^2 = 2 - 2 cos(x, y)).
-Pure Python (no numpy) and deterministic: the norm is summed in double precision in
-row order, each value divided in double and rounded to float32, so the output is
-byte-identical on every machine (the md5 in datasets.sh checks it). Zero rows stay zero.
+Pure Python (no numpy) and deterministic: the squared norm is math.fsum (the exactly
+rounded sum, the same on every Python version), each value divided in double and rounded
+to float32, so the output is byte-identical on every machine and Python (the md5 in datasets.sh checks it). Zero rows stay zero.
   python3 normalize_fvecs.py IN.fvecs OUT.fvecs"""
 import math
 import os
@@ -22,7 +22,7 @@ with open(src, "rb") as fi, open(tmp, "wb") as fo:
         d = struct.unpack("<i", h)[0]
         row = array("f")
         row.frombytes(fi.read(4 * d))
-        nrm = math.sqrt(sum(x * x for x in row))
+        nrm = math.sqrt(math.fsum(x * x for x in row))   # exactly rounded on every Python (sum() is compensated only since 3.12)
         if nrm > 0:
             row = array("f", [x / nrm for x in row])
         fo.write(h)
