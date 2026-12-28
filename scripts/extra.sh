@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Extra runs over several datasets, started as ./run.sh e1 | e2 | a1:
+#   e1, e2  FJoin with top-result seeds (hnsw_reuse_top, nsg_reuse_top), k = 100 only (at
+#           k = 10 the method equals hnsw_reuse / nsg_reuse, which other servers already ran)
+#           e1: 7 (GloVe angular, C = 5, 10, 20), 1 (SIFT, VecBench labels)
+#           e2: 8 (SIFT, C = 5, 10, 20), 4 (DEEP, C = 5, 10, 20), 11 (T2I, C = 5, 10, 20),
+#               10 (YFCC |a(y) - a(x)| < c, c = 0.3, 0.5), 5 (YFCC a(x) < a(y), c = 0.2), 2 (GIST, VecBench)
+#   a1      the ablation, k = 10 and 100, on all of the above: tree {SimJoin's Kruskal MST, phi-tree}
+#           x seeds {parent's results, multi-ancestor top results}, on HNSW and NSG; the fourth
+#           cell (phi-tree + multi-ancestor top results = FJoin) comes from e1 / e2.
+#           Methods: hnsw_kruskal_parent, hnsw_phi_parent, hnsw_kruskal_top and the nsg_ ones.
+# Every dataset is prepared first, one at a time with all threads (skipped where work/<ds> is
+# complete), so no preparation runs while searches are timed. Then the searches of a wave of
+# datasets run together in one pool of JOBS (default 16) processes; a1 runs GloVe angular last.
+# Results go where ./run.sh <n> puts them (results/<ds>/...); this log: results/extra_<id>.log.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+ID=${1:-}
+FJOIN=hnsw_reuse_top,nsg_reuse_top
+ABL=hnsw_kruskal_parent,hnsw_phi_parent,hnsw_kruskal_top,nsg_kruskal_parent,nsg_phi_parent,nsg_kruskal_top
+case $ID in
+  e1) export METHODS=$FJOIN KS=100;    WAVES=("7 1") ;;
+  e2) export METHODS=$FJOIN KS=100;    WAVES=("8 4 11 10 5 2") ;;
+  a1) export METHODS=$ABL   KS=10,100; WAVES=("8 1 2 4 11 10 5" "7") ;;
+  *) echo "usage: ./run.sh e1 | e2 | a1" >&2; exit 2 ;;
+esac
+export JOBS=${JOBS:-16}
+envof() { [ "$1" = 5 ] && echo "SIM_C=0.2"; true; }   # YFCC a(x) < a(y): only FJoin's c of the paper figure
+mkdir -p results work
+exec 9> "work/.extra_$ID.lock"
+flock -n 9 || { echo "./run.sh $ID is already running in this folder"; exit 1; }
+exec > >(tee -a "results/extra_$ID.log") 2>&1
+ts() { date '+%F %T'; }
+echo "==== $(ts) extra run $ID: METHODS=$METHODS KS=$KS JOBS=$JOBS waves: ${WAVES[*]/%/ |}"
+for w in "${WAVES[@]}"; do for ds in $w; do
+  echo "$(ts) prepare dataset $ds (progress: results/<dataset>/logs/run.log)"
+  env $(envof "$ds") PREP_ONLY=1 ./run.sh "$ds" > /dev/null || { echo "$(ts) preparation of dataset $ds FAILED"; exit 1; }
+done; done
+export SHARED_POOL=$PWD/work/.pool_$ID
+fail=0
+for w in "${WAVES[@]}"; do
+  echo "$(ts) searches of datasets $w"
+  pids=()
+  for ds in $w; do env $(envof "$ds") ./run.sh "$ds" > /dev/null & pids+=($!); sleep 2; done
+  for p in "${pids[@]}"; do wait "$p" || fail=1; done
+done
+[ $fail = 0 ] && echo "==== $(ts) extra run $ID: all done" \
+              || echo "==== $(ts) extra run $ID: some searches failed; run ./run.sh $ID again to redo only those"

@@ -21,6 +21,16 @@
  *                (+ y0 edges), seeds = the parent's results only, unfiltered
  *                NSG search (pool L=ef), keep the first k passers. A child of y0,
  *                or of a parent without results, runs nsg_post (fresh_fallback).
+ *   hnsw_reuse_top / nsg_reuse_top   FJoin with top-result seeds: as hnsw_reuse / nsg_reuse,
+ *                but every ancestor contributes only its first SEED_TOP (10) results, nearest
+ *                first (y0 as parent: its first SEED_TOP). At k = 10 this equals hnsw_reuse.
+ *   Ablation (tree x seeds; all two-hop, same code path as the reuse methods):
+ *     <g>_kruskal_parent   SimJoin's tree (kruskal_nsg.tree), the parent's results only
+ *     <g>_phi_parent       phi-tree (phi-MST / phi-AMST), the parent's results only
+ *     <g>_kruskal_top      SimJoin's tree, multi-ancestor top-result seeds
+ *     (<g>_reuse_top is the fourth cell: phi-tree + multi-ancestor top-result seeds)
+ *     <g> = hnsw (HNSW level 0, phi-MST) or nsg (NSG, phi-AMST). "Parent only": the parent's
+ *     results, y0's first k when the parent is y0.
  * (The original ACORN-1, faiss_acorn1, is a separate program: sj_acorn.cpp.)
  *
  * Numeric attributes (ATTR / YATTR ending in .f32): filters lt (a(x) < a(y)) and gt
@@ -53,6 +63,7 @@
  */
 #include <omp.h>
 
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <set>
@@ -69,12 +80,28 @@ struct Keep {                    // lab: data-side labels; x = UINT32_MAX in a t
     inline bool operator()(unsigned int y) const { return ((lab[y] == xl) == eq) && y != x; }
 };
 
-// "hnsw_reuse_c0.1" -> base "hnsw_reuse", tree suffix "_c0.1"; other names unchanged
+// the tree-ordered two-hop methods: reuse (FJoin) and the ablation cells
+struct Seeding { bool tree = false, nsg = false, kruskal = false, parent_only = false, top = false; };
+Seeding seeding_of(const std::string& b) {
+    static const char* names[] = {"hnsw_reuse", "nsg_reuse", "hnsw_reuse_top", "nsg_reuse_top",
+                                  "hnsw_phi_parent", "nsg_phi_parent", "hnsw_kruskal_parent", "nsg_kruskal_parent",
+                                  "hnsw_kruskal_top", "nsg_kruskal_top"};
+    Seeding s;
+    for (const char* nm : names) if (b == nm) s.tree = true;
+    if (!s.tree) return s;
+    auto ends = [&](const char* e) { const size_t l = strlen(e); return b.size() >= l && b.compare(b.size() - l, l, e) == 0; };
+    s.nsg = b.rfind("nsg_", 0) == 0;
+    s.kruskal = b.find("_kruskal_") != std::string::npos;
+    s.parent_only = ends("_parent");
+    s.top = ends("_top");
+    return s;
+}
+
+// "hnsw_reuse_c0.1" -> base "hnsw_reuse", tree suffix "_c0.1" (any tree method); other names unchanged
 void split_method(const std::string& m, std::string* base, std::string* suf) {
-    for (const char* b : {"hnsw_reuse", "nsg_reuse"}) {
-        const std::string p = std::string(b) + "_c";
-        if (m.rfind(p, 0) == 0 && m.size() > p.size()) { *base = b; *suf = m.substr(std::string(b).size()); return; }
-    }
+    const size_t p = m.rfind("_c");
+    if (p != std::string::npos && p + 2 < m.size() && m.find_first_not_of("0123456789.", p + 2) == std::string::npos &&
+        seeding_of(m.substr(0, p)).tree) { *base = m.substr(0, p); *suf = m.substr(p); return; }
     *base = m; suf->clear();
 }
 
@@ -99,6 +126,7 @@ int main(int argc, char** argv) {
     const auto methods = split(sj::envstr("METHODS", "hnsw_post,nsg_post,nsg_simjoin_post,hnsw_reuse,nsg_reuse,vbase"));
     const size_t TC = (size_t)sj::envlist("VBASE_TC", {50})[0];
     const int EVT = (int)sj::envlist("EVAL_THREADS", {2})[0];
+    const size_t SEED_TOP = (size_t)sj::envlist("SEED_TOP", {10})[0];   // *_top: results taken per ancestor
     double t0 = bench::elapsed();
 
     size_t d, n;
@@ -127,8 +155,12 @@ int main(int argc, char** argv) {
     sj::NSG g = sj::load_nsg(data + "/index/nsg.nsg", ny);
     std::map<std::string, sj::Tree> trees;   // the reuse trees of the current filter, by file name
     sj::Tree tk;                        // SimJoin's tree (label-independent)
-    for (const std::string& m : methods)
-        if (m == "nsg_simjoin_post" && !tk.load(data + "/trees/kruskal_nsg.tree")) { fprintf(stderr, "missing tree kruskal_nsg\n"); return 1; }
+    for (const std::string& m : methods) {
+        std::string b, suf; split_method(m, &b, &suf);
+        if ((m == "nsg_simjoin_post" || seeding_of(b).kruskal) && tk.parent.empty() && !tk.load(data + "/trees/kruskal_nsg.tree")) {
+            fprintf(stderr, "missing tree kruskal_nsg\n"); return 1;
+        }
+    }
     auto fn = hy.space.get_dist_func(); void* prm = hy.space.get_dist_func_param();
     sj::Visited vis(ny), dd(ny);
     std::mt19937 rng(20261217);
@@ -167,9 +199,9 @@ int main(int argc, char** argv) {
         trees.clear();
         auto tree_file = [&](const std::string& m) {   // "" for methods without a reuse tree
             std::string b, suf; split_method(m, &b, &suf);
-            if (b == "hnsw_reuse") return "phimst_hnsw_" + filt + suf;
-            if (b == "nsg_reuse") return "phiamst_nsg_" + filt + suf;
-            return std::string();
+            const Seeding sd = seeding_of(b);
+            if (!sd.tree || sd.kruskal) return std::string();
+            return (sd.nsg ? "phiamst_nsg_" : "phimst_hnsw_") + filt + suf;
         };
         for (const std::string& m : methods) {
             const std::string tf = tree_file(m);
@@ -188,9 +220,11 @@ int main(int argc, char** argv) {
                     std::string key = filt + "," + std::to_string(k) + "," + meth + "," + std::to_string(ef);
                     if (done.count(key)) { printf("  [skip] %s\n", key.c_str()); continue; }
                     std::string bm, msuf; split_method(meth, &bm, &msuf);   // base method name
-                    const bool reuse = bm == "hnsw_reuse" || bm == "nsg_reuse" || bm == "nsg_simjoin_post";
+                    const Seeding sm = seeding_of(bm);
+                    const bool reuse = sm.tree || bm == "nsg_simjoin_post";
                     const std::string tf = tree_file(meth);
-                    const sj::Tree* T = !tf.empty() ? &trees.at(tf) : bm == "nsg_simjoin_post" ? &tk : nullptr;
+                    const sj::Tree* T = !tf.empty() ? &trees.at(tf) : (bm == "nsg_simjoin_post" || sm.kruskal) ? &tk : nullptr;
+                    const size_t lim = sm.top ? std::min(SEED_TOP, k) : k;   // results taken per ancestor
                     const std::vector<int>& order = T ? T->order : nat;
                     std::fill(WN.begin(), WN.end(), 0);
                     double seed_nodes = 0, seeds_tot = 0; size_t fresh = 0;
@@ -200,19 +234,20 @@ int main(int argc, char** argv) {
                         for (size_t i = 0; i < m; i++) W[(size_t)x * k + i] = (uint32_t)ids[i];
                         WN[x] = (uint32_t)m;
                     };
-                    // combo seeds for x into `raw` (deduplicated); returns #source nodes
+                    // combo seeds for x into `raw` (deduplicated; the first `lim` results of each
+                    // ancestor); returns #source nodes
                     auto combo = [&](const sj::Tree& t, uint32_t x) -> size_t {
                         raw.clear(); dd.next(); size_t nodes = 0;
                         auto add_win = [&](int u) {
                             nodes++;
                             const uint32_t* w = W.data() + (size_t)u * k;
-                            for (uint32_t i = 0; i < WN[u]; i++) if (!dd.test_set(w[i])) raw.push_back(w[i]);
+                            for (uint32_t i = 0; i < WN[u] && i < lim; i++) if (!dd.test_set(w[i])) raw.push_back(w[i]);
                         };
                         const int p = t.parent[x];
                         if (p == sj::PAR_NONE) return 0;
                         if (p == sj::PAR_Y0) {
                             nodes++;
-                            for (size_t i = 0; i < t.y0win.size() && i < k; i++)
+                            for (size_t i = 0; i < t.y0win.size() && i < lim; i++)
                                 if (!dd.test_set(t.y0win[i])) raw.push_back(t.y0win[i]);
                             for (int s = 0; s < t.sibpos[x]; s++) add_win(t.y0kids[s]);
                         } else {
@@ -222,6 +257,18 @@ int main(int argc, char** argv) {
                             for (int s = 0; s < t.sibpos[x]; s++) add_win(t.cidx[t.coff[p] + s]);
                         }
                         return nodes;
+                    };
+                    // the parent's results only (ablation "parent" seeds); returns #source nodes
+                    auto parent_only = [&](const sj::Tree& t, uint32_t x) -> size_t {
+                        raw.clear();
+                        const int p = t.parent[x];
+                        if (p == sj::PAR_NONE) return 0;
+                        if (p == sj::PAR_Y0) {
+                            for (size_t i = 0; i < t.y0win.size() && i < k; i++) raw.push_back(t.y0win[i]);
+                        } else {
+                            for (uint32_t i = 0; i < WN[p]; i++) raw.push_back(W[(size_t)p * k + i]);
+                        }
+                        return 1;
                     };
 
                     // one probe; instantiated for the label and the numeric filter
@@ -255,8 +302,8 @@ int main(int argc, char** argv) {
                             std::vector<uint32_t> out;
                             for (const sj::Nb& b : pool) if (keep(b.id)) { out.push_back(b.id); if (out.size() == k) break; }
                             store(x, out);
-                        } else if (bm == "hnsw_reuse") {
-                            size_t nodes = combo(*T, x);
+                        } else if (sm.tree && !sm.nsg) {
+                            size_t nodes = sm.parent_only ? parent_only(*T, x) : combo(*T, x);
                             if (raw.empty()) {
                                 fresh++;
                                 store(x, filtered_slide_if(hy.index, q, k, ef, {}, keep, FilterMode::ACORN));
@@ -266,8 +313,8 @@ int main(int argc, char** argv) {
                                 auto top = hybrid::searchBaseLayer(hy.index, q, ef, keep, sh, hybrid::SearchMode::TWO_HOP);
                                 store(x, hybrid::heapInternalIds(std::move(top), k));
                             }
-                        } else if (bm == "nsg_reuse") {
-                            size_t nodes = combo(*T, x);
+                        } else if (sm.tree && sm.nsg) {
+                            size_t nodes = sm.parent_only ? parent_only(*T, x) : combo(*T, x);
                             vis.next();
                             if (raw.empty()) {
                                 fresh++;

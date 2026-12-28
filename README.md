@@ -21,7 +21,12 @@ the k nearest y in Y with label(y) = label(x).
 ./run.sh 9      # DEEP       X ⋈ Y, only the label set C = 20
 ./run.sh 10     # YFCC       X ⋈ Y, filter |a(y) − a(x)| < c, c = 0.3 and 0.5
 ./run.sh 11     # T2I        X ⋈ Y, 1,000,000 x 200 each (rows 0–1M and 1M–2M of Text-to-Image-10M), inner product, C = 5, 10, 20
+./run.sh e1     # extra: FJoin with top-result seeds, k = 100, on 7 and 1
+./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
+./run.sh a1     # extra: the ablation (tree x seeds) on all of them
 ```
+
+The three extra runs are described in *Extra runs* below.
 
 Datasets 5 and 6 (YFCC) join two different sets with a **numeric** attribute instead of a label;
 see *YFCC: numeric attribute* below.
@@ -181,6 +186,8 @@ y0 rule described below differ.
 | 5 | `hnsw_reuse` | reuse + combo + two-hop on HNSW level 0, φ-MST order |
 | 6 | `nsg_reuse` | reuse + combo + two-hop on NSG, φ-AMST order |
 | 7 | `vbase`, `vbase_tc1` | VBASE (relaxed monotonicity) on HNSW, one method and one curve: `vbase` rows use the default term_cond = 50, `vbase_tc1` rows are the same search with term_cond = 1, its minimum latency |
+| 8 | `hnsw_reuse_top`, `nsg_reuse_top` | FJoin with top-result seeds: as 5 and 6, but each ancestor gives only its first 10 results (extra runs e1, e2) |
+| – | `hnsw_kruskal_parent`, `hnsw_phi_parent`, `hnsw_kruskal_top` (and `nsg_`) | ablation cells (extra run a1; see *Extra runs*) |
 
 **Reuse + combo (5, 6).** Probes run in BFS order of the tree. There is no descent and no fresh
 init: the two-hop search starts on the bottom layer from the union of three result sets:
@@ -280,6 +287,35 @@ grep "already done" results/sift/logs/run.log | tail -n 1           # units kept
 awk 'FNR == 2' results/sift/raw/eq_*.csv | wc -l                    # rows on disk
 pkill -f run.sh; pkill -f experiments.sh; pkill "sj_(run|acorn)"    # stop everything
 ```
+
+### Extra runs (e1, e2, a1)
+
+Each runs one command for several datasets; start it detached like the others:
+
+```bash
+nohup ./run.sh e1 > /dev/null 2>&1 &      # or e2, a1
+tail -f results/extra_e1.log              # which dataset / wave it is on
+tail -n 4 results/*/logs/run.log results/*/*/logs/run.log 2>/dev/null   # per-dataset progress
+```
+
+- **e1, e2: FJoin with top-result seeds** (`hnsw_reuse_top`, `nsg_reuse_top`). The seeds are the
+  same multi-ancestor set as `hnsw_reuse` / `nsg_reuse` (parent, grandparent, earlier siblings),
+  but each ancestor gives only its first 10 results, nearest first (`SEED_TOP`), instead of all k.
+  The two-hop search expands from there, so no extra expansion is needed. Only k = 100 runs: at
+  k = 10 the first 10 results are all of them, so the method equals `hnsw_reuse` / `nsg_reuse`,
+  which the earlier runs already have. e1: datasets 7 and 1; e2: 8, 4, 11, 10, 5 (c = 0.2) and 2.
+- **a1: the ablation**, k = 10 and 100, on all datasets of e1 and e2. Order tree {SimJoin's
+  Kruskal MST over the exact 100-NN graph, φ-tree} × seeds {the parent's results, multi-ancestor top
+  results}, on HNSW (φ-MST) and on NSG (φ-AMST), all with the same two-hop search. a1 runs three
+  cells per graph: `<g>_kruskal_parent` (SimJoin's tree and seeds), `<g>_phi_parent` and
+  `<g>_kruskal_top`; the fourth, φ-tree + top results, is `<g>_reuse_top` from e1 / e2.
+
+Every dataset is prepared first, one at a time with all threads (nothing is redone where
+`work/<dataset>` is complete). Only then do the searches start, all datasets of a wave sharing
+one pool of `JOBS` processes (default 16 here), so no preparation runs while searches are timed.
+a1 runs GloVe angular in a second wave, after the others. Results go to the usual folders
+(`results/<dataset>/raw/`); the merged `selfjoin_<name>.csv` of a dataset then holds only the
+methods of the last run, so take results from `raw/`.
 
 ### Updating a server that already has results
 

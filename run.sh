@@ -11,6 +11,9 @@
 #   ./run.sh 9      # DEEP X ⋈ Y, only the label set C = 20 (dataset 4 = C = 5, 10, 20)
 #   ./run.sh 10     # YFCC X ⋈ Y, filter |a(y) - a(x)| < c, c = 0.3 and 0.5
 #   ./run.sh 11     # Text-to-Image X ⋈ Y (two 1,000,000 x 200 slices, inner product), C = 5, 10, 20
+#   ./run.sh e1     # extra: FJoin with top-result seeds, k = 100, on 7 and 1
+#   ./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
+#   ./run.sh a1     # extra: the ablation (tree x seeds) on all of them (scripts/extra.sh)
 # Steps: build -> fetch + verify vectors -> ground truth, HNSW + phi-MST, NSG,
 # phi-AMST, Kruskal tree, ACORN-1 index -> the searches (eq; k x method x ef).
 # DEEP is a two-set join (probes X, data Y; trees over X, search graphs over Y). It runs
@@ -26,7 +29,8 @@
 #      DATA_SRC (dir or user@host:/dir that already holds the vectors).
 set -euo pipefail
 cd "$(dirname "$0")"
-[ $# -eq 1 ] || { sed -n '2,13p' "$0"; exit 2; }
+case "${1:-}" in e1|e2|a1) exec scripts/extra.sh "$1" ;; esac
+[ $# -eq 1 ] || { sed -n '2,16p' "$0"; exit 2; }
 source scripts/datasets.sh
 ds_select "$1"
 export FILTERS=${FILTERS:-$DS_FILTER}            # eq; YFCC: lt (5) or gt (6)
@@ -67,9 +71,10 @@ for s in "${SETS[@]}"; do
 done
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 [ $fail = 0 ] || { echo "preparation FAILED (see the messages above)"; exit 1; }
+[ -n "${PREP_ONLY:-}" ] && { echo "==== $(date '+%F %T') prepared (PREP_ONLY): no searches started"; exit 0; }
 
 # searches: several label sets share one pool of JOBS processes
-[ "$NS" -gt 1 ] && export SHARED_POOL=$W/.pool
+if [ "$NS" -gt 1 ] || [ -n "${SHARED_POOL:-}" ]; then export SHARED_POOL=${SHARED_POOL:-$W/.pool}; fi   # extra runs: one pool for several datasets
 pids=()
 for s in "${SETS[@]}"; do
   read -r name attr _ sub yattr _ filt <<< "$s"

@@ -24,7 +24,7 @@ METHODS=${METHODS:-vbase,vbase_tc1,faiss_acorn1,hnsw_reuse,nsg_reuse,nsg_simjoin
 if [ -n "${SIM_C:-}" ]; then              # numeric attribute: one reuse method per c
   ms=""
   for m in ${METHODS//,/ }; do
-    case $m in hnsw_reuse|nsg_reuse) for c in ${SIM_C//,/ }; do ms+="${m}_c$c,"; done ;; *) ms+="$m," ;; esac
+    case $m in hnsw_reuse|nsg_reuse|hnsw_reuse_top|nsg_reuse_top|hnsw_phi_parent|nsg_phi_parent) for c in ${SIM_C//,/ }; do ms+="${m}_c$c,"; done ;; *) ms+="$m," ;; esac
   done
   METHODS=${ms%,}
 fi
