@@ -9,7 +9,10 @@ Every line is "<token> v1 ... v200"; tokens can contain odd unicode, so the
 import struct
 import sys
 
-import numpy as np
+try:                      # numpy when available; otherwise struct, which gives the same bytes
+    import numpy as np    # (both parse each value to a double and round it to float32)
+except ImportError:
+    np = None
 
 D = 200
 out = sys.argv[1]
@@ -19,10 +22,13 @@ with open(out + ".tmp", "wb") as f:
     buf = []
     for line in sys.stdin.buffer:
         parts = line.rstrip(b"\n").rstrip(b"\r").split(b" ")
-        v = np.array(parts[-D:], dtype=np.float32)
-        if v.shape[0] != D:
-            sys.exit(f"line {n + 1}: {v.shape[0]} values")
-        buf.append(hdr + v.tobytes())
+        vals = parts[-D:]
+        if len(vals) != D:
+            sys.exit(f"line {n + 1}: {len(vals)} values")
+        if np is not None:
+            buf.append(hdr + np.array(vals, dtype=np.float32).tobytes())
+        else:
+            buf.append(hdr + struct.pack(f"{D}f", *map(float, vals)))
         n += 1
         if len(buf) == 65536:
             f.write(b"".join(buf)); buf = []
