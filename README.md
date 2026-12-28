@@ -23,7 +23,7 @@ the k nearest y in Y with label(y) = label(x).
 ./run.sh 11     # T2I        X ⋈ Y, 1,000,000 x 200 each (rows 0–1M and 1M–2M of Text-to-Image-10M), inner product, C = 5, 10, 20
 ./run.sh e1     # extra: FJoin with top-result seeds, k = 100, on 7 and 1
 ./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
-./run.sh a1     # extra: the ablation (tree x seeds) on all of them
+./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2) on 3 (GloVe, VecBench labels)
 ```
 
 The three extra runs are described in *Extra runs* below.
@@ -304,11 +304,11 @@ tail -n 4 results/*/logs/run.log results/*/*/logs/run.log 2>/dev/null   # per-da
   The two-hop search expands from there, so no extra expansion is needed. Only k = 100 runs: at
   k = 10 the first 10 results are all of them, so the method equals `hnsw_reuse` / `nsg_reuse`,
   which the earlier runs already have. e1: datasets 7 and 1; e2: 8, 4, 11, 10, 5 (c = 0.2) and 2.
-- **a1: the ablation**, k = 10 and 100, on all datasets of e1 and e2. Order tree {SimJoin's
-  Kruskal MST over the exact 100-NN graph, φ-tree} × seeds {the parent's results, multi-ancestor top
-  results}, on HNSW (φ-MST) and on NSG (φ-AMST), all with the same two-hop search. a1 runs three
-  cells per graph: `<g>_kruskal_parent` (SimJoin's tree and seeds), `<g>_phi_parent` and
-  `<g>_kruskal_top`; the fourth, φ-tree + top results, is `<g>_reuse_top` from e1 / e2.
+- **a1: the ablation**, k = 10 and 100, on dataset 3 only (GloVe1.2M, VecBench labels). Order
+  tree {SimJoin's Kruskal MST over the exact 100-NN graph, φ-tree} × seeds {the parent's results,
+  multi-ancestor top results}, on HNSW (φ-MST) and on NSG (φ-AMST), all with the same two-hop
+  search. All four cells per graph run on the same machine: `<g>_kruskal_parent` (SimJoin's tree
+  and seeds), `<g>_phi_parent`, `<g>_kruskal_top` and `<g>_reuse_top` (FJoin).
 
 Every dataset is prepared first, one at a time with all threads (nothing is redone where
 `work/<dataset>` is complete). e1 and e2 then time the offline cost of one label set per dataset
@@ -318,7 +318,7 @@ build over X with the φ-MST taken from the insertion candidates (single thread 
 and SimJoin trees, and the file sizes, written to `results/<dataset>/[<set>/]offline.txt`.
 Only then do the searches start, all datasets of a wave sharing
 one pool of `JOBS` processes (default 16 here), so no preparation runs while searches are timed.
-a1 runs GloVe angular in a second wave, after the others. Results go to the usual folders
+Results go to the usual folders
 (`results/<dataset>/raw/`); the merged `selfjoin_<name>.csv` of a dataset then holds only the
 methods of the last run, so take results from `raw/`.
 

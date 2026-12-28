@@ -13,7 +13,7 @@
 #   ./run.sh 11     # Text-to-Image X ⋈ Y (two 1,000,000 x 200 slices, inner product), C = 5, 10, 20
 #   ./run.sh e1     # extra: FJoin with top-result seeds, k = 100, on 7 and 1
 #   ./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
-#   ./run.sh a1     # extra: the ablation (tree x seeds) on all of them (scripts/extra.sh)
+#   ./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2) on 3 (GloVe, VecBench labels) (scripts/extra.sh)
 # Steps: build -> fetch + verify vectors -> ground truth, HNSW + phi-MST, NSG,
 # phi-AMST, Kruskal tree, ACORN-1 index -> the searches (eq; k x method x ef).
 # DEEP is a two-set join (probes X, data Y; trees over X, search graphs over Y). It runs
