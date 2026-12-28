@@ -311,7 +311,12 @@ tail -n 4 results/*/logs/run.log results/*/*/logs/run.log 2>/dev/null   # per-da
   `<g>_kruskal_top`; the fourth, φ-tree + top results, is `<g>_reuse_top` from e1 / e2.
 
 Every dataset is prepared first, one at a time with all threads (nothing is redone where
-`work/<dataset>` is complete). Only then do the searches start, all datasets of a wave sharing
+`work/<dataset>` is complete). e1 and e2 then time the offline cost of one label set per dataset
+with nothing else running (`scripts/offline.sh`; e1: 7 C10; e2: 8 C10, 4 C10, 11 C10, 10 c0.3, 2):
+the NSG build from the exact 100-NN graph (all threads), a pure HNSW build over X and an HNSW
+build over X with the φ-MST taken from the insertion candidates (single thread each), the φ-AMST
+and SimJoin trees, and the file sizes, written to `results/<dataset>/[<set>/]offline.txt`.
+Only then do the searches start, all datasets of a wave sharing
 one pool of `JOBS` processes (default 16 here), so no preparation runs while searches are timed.
 a1 runs GloVe angular in a second wave, after the others. Results go to the usual folders
 (`results/<dataset>/raw/`); the merged `selfjoin_<name>.csv` of a dataset then holds only the

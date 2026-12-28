@@ -2,12 +2,15 @@
  * sj_build.cpp -- graphs and join trees for the filtered self-join.
  *
  * Stage "hnsw"  (single-threaded, insertion order = row order)
- *   Builds the HNSW index (M, efC) and, IN THE SAME INSERTION PASS, the
- *   phi-MST parent of every node (mst_construct.h, unchanged): before each
- *   addPoint, one efC search over the prefix already inserted; among the FIRST
- *   phi candidates pick the nearest one with the same label, else the nearest
- *   candidate. hnswlib is not modified. Then y0 = the HNSW entry point is
- *   inserted (below), once per filter.
+ *   Builds the HNSW index (M, efC) and the phi-MST parent of every node: among the
+ *   FIRST phi of efC candidates pick the nearest one with the same label, else the
+ *   nearest candidate. The candidates come from one extra efC search before each
+ *   addPoint (mst_construct.h; PHIMST_SEARCH=1, the default here, so the trees stay
+ *   those of the earlier runs). PHIMST_SEARCH=0 takes them from the insertion's own
+ *   level-0 search instead, in the same pass (sj_fused.h: addPoint copied, graph
+ *   byte-identical; hnswlib is not modified): the same parents for label attributes,
+ *   all but ~0.03% for numeric ones (stage fusedcheck). Then y0 = the HNSW entry point
+ *   is inserted (below), once per filter.
  *     -> index/hnsw_M<M>_efc<efC>.bin, trees/phimst_hnsw_{eq,neq}.tree
  *
  * Stage "nsg"   (needs gt/knn100.* and the GitHub NSG index built from it)
@@ -77,17 +80,37 @@
  *   sj_build hnsw BASE WORK ATTR.ivecs [YBASE YATTR]
  *   sj_build nsg  BASE WORK ATTR.ivecs [YBASE YATTR]
  *   sj_build kruskal BASE WORK ATTR.ivecs [YBASE YATTR]
+ *   sj_build offline BASE WORK ATTR.ivecs [YBASE YATTR]
+ *
+ * Stage "offline" (after the other stages; reads WORK, writes nothing there): build cost,
+ * index sizes and tree quality, printed as OFFLINE_* lines.
+ *   OFFLINE_BUILD   pure HNSW build over X and the HNSW build over X with the phi-MST (one
+ *                   attribute setting), single thread. Every dataset is assumed to have its
+ *                   own graph, so in a two-set join too the phi-MST costs only the difference;
+ *                   skipped with OFFLINE_BUILD=0; OFFLINE_BUILD_ONLY=1 stops after it.
+ *                   The phi-MST takes its candidates from HNSW's own insertion search
+ *                   (sj_fused.h); OFFLINE_PHIMST_SEARCH=1 times the extra-search variant
+ *   OFFLINE_TREES   phi-AMST and SimJoin Kruskal tree from X's kNN graph (loading excluded)
+ *   OFFLINE_EMST    the exact Euclidean MST of X (sj_emst.h)
+ *   OFFLINE_TREE    every tree file in WORK/trees: total L2 length against the exact MST of
+ *                   X + {y0} (the node set of the tree); both skipped with OFFLINE_EMST=0
+ *   OFFLINE_SIZE    the files of WORK/index and WORK/trees
  *   env: M (32) EFC (200) Y0_EF (200) Y0_K (100) Y0_FORCE (10) PHI (#labels; numeric: all)
  *        SIM_C (numeric only; 0.1,0.2; near<c>: c)  FILTERS (numeric: near<c> selects that filter)
  */
+#include <dirent.h>
 #include <sys/stat.h>
 
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <sstream>
 
 #include "demos/mst_construct.h"
 #include "sj_common.h"
+#include "sj_emst.h"
+#include "sj_fused.h"
 
 namespace {
 
@@ -207,11 +230,51 @@ std::unique_ptr<bench::HnswIndex> build_index_with_msts_num(
     return h;
 }
 
+// The phi-MST without an extra search (default): the parent rule above, applied to the
+// efC candidates that HNSW's own insertion search already returns (sj_fused.h; the HNSW
+// graph is byte-identical to hnswlib's addPoint build). same(j, cand, i): is candidate
+// row cand acceptable for row i in tree variant j (same label / similar value at c_j).
+template <class Same>
+std::unique_ptr<bench::HnswIndex> build_index_with_msts_fused(
+        const float* xX, size_t nx, size_t d, size_t T, Same same, size_t phi, size_t M, size_t efC,
+        std::vector<std::vector<int>>* parents_out, std::vector<mstc::MstStats>* stats_out) {
+    parents_out->assign(T, std::vector<int>(nx, -1));
+    stats_out->assign(T, mstc::MstStats());
+    std::vector<double> dist_sum(T, 0.0);
+    double pick_s = 0;
+    const double t0 = bench::elapsed();
+    auto h = sj::build_index_fused(xX, nx, d, M, efC, [&](size_t i, const std::vector<sj::Cand>& c) {
+        const double tm = bench::elapsed();
+        for (size_t j = 0; j < T; j++) {
+            const size_t lim = std::min(phi, c.size());
+            size_t k = 0;
+            while (k < lim && !same(j, (int)c[k].second, (int)i)) k++;
+            mstc::MstStats& st = (*stats_out)[j];
+            if (k < lim) st.same_label++;
+            else { k = 0; st.fallback++; }          // else the nearest candidate
+            (*parents_out)[j][i] = (int)c[k].second; // internal id == row (rows inserted in order)
+            dist_sum[j] += c[k].first;
+        }
+        pick_s += bench::elapsed() - tm;
+    });
+    const double total = bench::elapsed() - t0;
+    for (size_t j = 0; j < T; j++) {
+        mstc::MstStats& st = (*stats_out)[j];
+        st.nx = nx;
+        const size_t linked = st.same_label + st.fallback;
+        st.roots = nx - linked;
+        st.build_s = total;
+        st.mst_s = pick_s;                          // parent choice only (no search)
+        st.mean_parent_dist = linked ? std::sqrt(dist_sum[j] / (double)linked) : 0.0;
+    }
+    return h;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    if (argc != 5 && argc != 7) { fprintf(stderr, "usage: %s hnsw|nsg|kruskal BASE WORK ATTR.{ivecs,f32} [YBASE YATTR]\n", argv[0]); return 2; }
+    if (argc != 5 && argc != 7) { fprintf(stderr, "usage: %s hnsw|nsg|kruskal|offline|fusedcheck BASE WORK ATTR.{ivecs,f32} [YBASE YATTR]\n", argv[0]); return 2; }
     const bool self = argc == 5;
     const std::string stage = argv[1], work = argv[3];
     const size_t M = (size_t)sj::envlist("M", {32})[0];
@@ -308,6 +371,20 @@ int main(int argc, char** argv) {
         return r;
     };
     const std::string kdir = self ? "/gt/" : "/gtx/";   // X's own exact 100-NN graph
+    // phi-MST builder. Default: from HNSW's own insertion candidates (no extra search).
+    // PHIMST_SEARCH=1: the earlier variant with one extra efC search before each insertion.
+    auto build_phimst = [&](const std::vector<float>& cv, bool extra_search,
+                            std::vector<std::vector<int>>* parents, std::vector<mstc::MstStats>* st) {
+        if (extra_search)
+            return num ? build_index_with_msts_num(X, n, d, ax.val, cv, PHI, M, EFC, parents, st)
+                       : mstc::build_index_with_msts(X, n, d, {lab}, {PHI}, M, EFC, parents, st);
+        if (num)
+            return build_index_with_msts_fused(X, n, d, cv.size(),
+                    [&](size_t j, int x, int i) { return std::fabs(ax.val[x] - ax.val[i]) < cv[j]; }, PHI, M, EFC, parents, st);
+        return build_index_with_msts_fused(X, n, d, 1, [&](size_t, int x, int i) { return lab[x] == lab[i]; }, PHI, M, EFC, parents, st);
+    };
+    const bool PHIMST_SEARCH = sj::envlist("PHIMST_SEARCH", {1})[0] != 0;              // stage hnsw
+    const bool OFF_PHIMST_SEARCH = sj::envlist("OFFLINE_PHIMST_SEARCH", {0})[0] != 0;  // stage offline
 
     if (stage == "hnsw") {
         std::vector<std::vector<int>> parents; std::vector<mstc::MstStats> st;
@@ -324,13 +401,12 @@ int main(int argc, char** argv) {
         }
         printf("[%.1f s] building HNSW M=%zu efC=%zu over %s%zu points + phi-MST (phi = %s), single thread\n",
                bench::elapsed() - t0, M, EFC, self ? "" : "X (for its phi-MST only) ", n, phis.c_str());
-        auto h = num ? build_index_with_msts_num(X, n, d, ax.val, cs, PHI, M, EFC, &parents, &st)
-                     : mstc::build_index_with_msts(X, n, d, {lab}, {PHI}, M, EFC, &parents, &st);
+        auto h = build_phimst(cs, PHIMST_SEARCH, &parents, &st);
         for (size_t i = 0; i < n; i++)
             if (h->index.getExternalLabel((tableint)i) != i) { fprintf(stderr, "internal id != row\n"); return 1; }
         if (self) h->index.saveIndex(hpath);
-        printf("[%.1f s] HNSW built in %.1f s (incl. phi-MST candidate searches %.1f s)%s  maxlevel=%d ep=%u\n",
-               bench::elapsed() - t0, st[0].build_s, st[0].mst_s, self ? (" -> " + std::string(hpath)).c_str() : " (not kept)",
+        printf("[%.1f s] HNSW built in %.1f s (incl. phi-MST %s %.1f s)%s  maxlevel=%d ep=%u\n",
+               bench::elapsed() - t0, st[0].build_s, PHIMST_SEARCH ? "extra candidate searches" : "parent choice from the insertion candidates", st[0].mst_s, self ? (" -> " + std::string(hpath)).c_str() : " (not kept)",
                h->index.maxlevel_, h->index.enterpoint_node_);
         auto& index = self ? h->index : hy->index;     // the search index
         for (size_t v = 0; v < NV; v++) {
@@ -428,6 +504,121 @@ int main(int argc, char** argv) {
         sj::Tree t = sj::kruskal_tree(E, n, y0, {}, &ks);
         t.save(work + "/trees/kruskal_nsg.tree");
         print_tree("kruskal_nsg", "any", t, ks, describe(t, same_of(0), X, d, fn, prm));   // numeric: similar at the first c
+    } else if (stage == "offline") {
+        auto listdir = [](const std::string& dir) {
+            std::vector<std::string> v; DIR* dp = opendir(dir.c_str());
+            if (dp) { while (dirent* e = readdir(dp)) if (e->d_name[0] != '.') v.push_back(e->d_name); closedir(dp); }
+            std::sort(v.begin(), v.end()); return v;
+        };
+        auto fsize = [](const std::string& p) -> long long { struct stat sb; return stat(p.c_str(), &sb) == 0 ? (long long)sb.st_size : -1; };
+        printf("OFFLINE,join=%s,nx=%zu,ny=%zu,d=%zu,M=%zu,efC=%zu,phi=%s%s\n", self ? "self" : "two-set", n, ny, d, M, EFC, phis.c_str(),
+               num ? (",c=" + cnames[0]).c_str() : "");
+        if (sj::envlist("OFFLINE_BUILD", {1})[0] != 0) {
+            double tb = bench::elapsed();
+            { auto h = bench::build_index(X, n, d, M, EFC); }   // X's own graph (every dataset has one)
+            const double t_pure = bench::elapsed() - tb;
+            printf("[%.1f s] pure HNSW over X built in %.1f s\n", bench::elapsed() - t0, t_pure);
+            std::vector<std::vector<int>> parents; std::vector<mstc::MstStats> st;
+            tb = bench::elapsed();
+            { auto h = build_phimst({cs.empty() ? 0.f : cs[0]}, OFF_PHIMST_SEARCH, &parents, &st); }
+            const double t_mst = bench::elapsed() - tb;
+            tb = bench::elapsed();
+            std::vector<sj::Edge> E; E.reserve(n);
+            for (size_t i = 0; i < n; i++) { int p = parents[0][i]; if (p >= 0) E.push_back({fn(X + i * d, X + (size_t)p * d, prm), (int)i, p}); }
+            sj::KruskalStats ks; sj::Tree t = sj::kruskal_tree(E, n, 0, {}, &ks);
+            const double t_asm = bench::elapsed() - tb;
+            printf("OFFLINE_BUILD,hnsw_pure_s=%.1f,hnsw_with_phimst_s=%.1f,phimst_parent_choice_s=%.2f,phimst_assembly_s=%.2f,phimst_method=%s,phimst_graph=%s\n",
+                   t_pure, t_mst, st[0].mst_s, t_asm, OFF_PHIMST_SEARCH ? "extra_search" : "insertion_candidates",
+                   "X's own HNSW (both builds over X)");
+            if (sj::envlist("OFFLINE_BUILD_ONLY", {0})[0] != 0) { printf("[%.1f s] done\n", bench::elapsed() - t0); return 0; }
+        }
+        size_t kn, kk, kn2, kk2;
+        std::vector<int> KI = sj::read_vecs<int>(work + kdir + "knn100.ivecs", &kn, &kk);
+        std::vector<float> KD = sj::read_vecs<float>(work + kdir + "knn100.fvecs", &kn2, &kk2);
+        if (kn != n || kn2 != n || kk != kk2) { fprintf(stderr, "knn graph shape mismatch\n"); return 1; }
+        const sj::NSG g = sj::load_nsg(work + "/index/nsg.nsg", ny);
+        {   // phi-AMST (first attribute setting) and SimJoin's Kruskal tree, from the loaded kNN graph
+            double tb = bench::elapsed();
+            auto same = same_of(0);
+            std::vector<sj::Edge> E0; E0.reserve(n * kk / 2);
+            for (size_t u = 0; u < n; u++) {
+                const int* nb = KI.data() + u * kk; const float* nd = KD.data() + u * kk;
+                bool similar = false;
+                for (size_t r = 0; r < PHI && r < kk; r++) if (nb[r] >= 0 && same(nb[r], (int)u)) { similar = true; break; }
+                for (size_t r = 0; r < kk; r++) {
+                    if (nb[r] < 0 || (similar && !same(nb[r], (int)u))) continue;
+                    E0.push_back({nd[r], (int)u, nb[r]});
+                }
+            }
+            sj::KruskalStats ks; sj::Tree t = sj::kruskal_tree(E0, n, (int)g.ep, {}, &ks);
+            const double t_amst = bench::elapsed() - tb;
+            tb = bench::elapsed();
+            std::vector<sj::Edge> E; E.reserve(n * kk + n);
+            for (size_t v = 0; v < n; v++) for (size_t r = 0; r < kk; r++) { int u = KI[v * kk + r]; if (u >= 0) E.push_back({KD[v * kk + r], (int)v, u}); }
+            const float* yv = Y + (size_t)g.ep * d;
+            for (size_t i = 0; i < n; i++) E.push_back({fn(X + i * d, yv, prm), (int)i, (int)n});
+            sj::KruskalStats ks2; sj::Tree t2 = sj::kruskal_tree(E, n, (int)g.ep, {}, &ks2);
+            printf("OFFLINE_TREES,phiamst_s=%.2f,simjoin_kruskal_s=%.2f\n", t_amst, bench::elapsed() - tb);
+        }
+        if (sj::envlist("OFFLINE_EMST", {1})[0] == 0) {   // tree lengths do not depend on the machine
+            for (const std::string& dir : {std::string("index"), std::string("trees")})
+                for (const std::string& f : listdir(work + "/" + dir))
+                    printf("OFFLINE_SIZE,file=%s/%s,bytes=%lld\n", dir.c_str(), f.c_str(), fsize(work + "/" + dir + "/" + f));
+            printf("[%.1f s] done (OFFLINE_EMST=0)\n", bench::elapsed() - t0);
+            return 0;
+        }
+        double tb = bench::elapsed();
+        sj::EmstResult R = sj::exact_emst(X, n, d, KI.data(), KD.data(), kk, fn, prm);
+        printf("OFFLINE_EMST,len=%.6f,edges=%zu,rounds=%zu,brute_forced_points=%zu,s=%.1f\n", R.len, R.edges.size(), R.rounds, R.brute, bench::elapsed() - tb);
+        std::map<int, double> emst_y0;   // y0 -> length of the exact MST of X + {y0}
+        for (const std::string& f : listdir(work + "/trees")) {
+            if (f.size() < 5 || f.compare(f.size() - 5, 5, ".tree") != 0) continue;
+            sj::Tree t; if (!t.load(work + "/trees/" + f)) { fprintf(stderr, "cannot read %s\n", f.c_str()); continue; }
+            const float* yv = Y + (size_t)t.y0 * d;
+            double len = 0; size_t e = 0, roots = 0;
+            for (size_t x = 0; x < t.parent.size(); x++) {
+                const int p = t.parent[x];
+                if (p >= 0) { len += std::sqrt((double)fn(X + x * d, X + (size_t)p * d, prm)); e++; }
+                else if (p == sj::PAR_Y0) { len += std::sqrt((double)fn(X + x * d, yv, prm)); e++; }
+                else roots++;
+            }
+            if (!emst_y0.count(t.y0)) emst_y0[t.y0] = sj::emst_plus_point(R, X, n, d, yv, fn, prm);
+            const double ref = emst_y0[t.y0];
+            printf("OFFLINE_TREE,file=%s,y0=%d,edges=%zu,other_roots=%zu,len=%.6f,exact_mst_len=%.6f,ratio=%.4f\n",
+                   f.c_str(), t.y0, e, roots, len, ref, len / ref);
+        }
+        for (const std::string& dir : {std::string("index"), std::string("trees")})
+            for (const std::string& f : listdir(work + "/" + dir))
+                printf("OFFLINE_SIZE,file=%s/%s,bytes=%lld\n", dir.c_str(), f.c_str(), fsize(work + "/" + dir + "/" + f));
+    } else if (stage == "fusedcheck") {
+        // (1) the fused build gives hnswlib's graph byte for byte; (2) how its phi-MST compares
+        // with the extra-search phi-MST (parents, length). Uses the first FC_N rows (default all).
+        const size_t N0 = n; n = std::min(n, (size_t)sj::envlist("FC_N", {(double)n})[0]);
+        printf("FUSEDCHECK rows=%zu of %zu\n", n, N0);
+        const std::string pa = work + "/fc_pure.bin", pb = work + "/fc_fused.bin";
+        double tb = bench::elapsed();
+        { auto h = bench::build_index(X, n, d, M, EFC); h->index.saveIndex(pa); }
+        const double t_pure = bench::elapsed() - tb;
+        std::vector<std::vector<int>> pf, ps; std::vector<mstc::MstStats> sf, ss;
+        const std::vector<float> c0{cs.empty() ? 0.f : cs[0]};
+        tb = bench::elapsed();
+        { auto h = build_phimst(c0, false, &pf, &sf); h->index.saveIndex(pb); }
+        const double t_fused = bench::elapsed() - tb;
+        tb = bench::elapsed();
+        { auto h = build_phimst(c0, true, &ps, &ss); }
+        const double t_search = bench::elapsed() - tb;
+        auto slurp = [](const std::string& p) { std::ifstream f(p, std::ios::binary); return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()); };
+        const bool same_bytes = slurp(pa) == slurp(pb);
+        remove(pa.c_str()); remove(pb.c_str());
+        size_t agree = 0; double lf = 0, ls = 0;
+        for (size_t i = 0; i < n; i++) {
+            agree += pf[0][i] == ps[0][i];
+            if (pf[0][i] >= 0) lf += std::sqrt((double)fn(X + i * d, X + (size_t)pf[0][i] * d, prm));
+            if (ps[0][i] >= 0) ls += std::sqrt((double)fn(X + i * d, X + (size_t)ps[0][i] * d, prm));
+        }
+        printf("FUSEDCHECK,graph_identical_to_addPoint=%s,pure_s=%.1f,fused_s=%.1f,extra_search_s=%.1f,"
+               "parents_equal=%zu/%zu,same_label_fused=%zu,same_label_search=%zu,parent_len_fused=%.4f,parent_len_search=%.4f\n",
+               same_bytes ? "yes" : "NO", t_pure, t_fused, t_search, agree, n, sf[0].same_label, ss[0].same_label, lf, ls);
     } else {
         fprintf(stderr, "unknown stage %s\n", stage.c_str()); return 2;
     }

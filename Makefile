@@ -30,9 +30,10 @@ build/sj_gt: src/sj_gt.cpp $(DEPS)
 	@mkdir -p build
 	@[ -n "$(BLAS_LIBS)" ] || { echo "no BLAS with cblas_sgemm found (install OpenBLAS, or set BLAS_LIBS=...)"; exit 1; }
 	$(CXX) $(CXXFLAGS) $(INC) -o $@ $< $(BLAS_LIBS) -lpthread -lm -ldl
-build/sj_build: src/sj_build.cpp $(DEPS)
+build/sj_build: src/sj_build.cpp src/sj_emst.h src/sj_fused.h $(DEPS)
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(INC) -o $@ $<
+	@[ -n "$(BLAS_LIBS)" ] || { echo "no BLAS with cblas_sgemm found (install OpenBLAS, or set BLAS_LIBS=...)"; exit 1; }
+	$(CXX) $(CXXFLAGS) $(INC) -o $@ $< $(BLAS_LIBS) -lpthread -lm -ldl
 build/sj_run: src/sj_run.cpp $(DEPS)
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(INC) -o $@ $<

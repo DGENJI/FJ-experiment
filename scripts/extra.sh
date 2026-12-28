@@ -10,7 +10,11 @@
 #           cell (phi-tree + multi-ancestor top results = FJoin) comes from e1 / e2.
 #           Methods: hnsw_kruskal_parent, hnsw_phi_parent, hnsw_kruskal_top and the nsg_ ones.
 # Every dataset is prepared first, one at a time with all threads (skipped where work/<ds> is
-# complete), so no preparation runs while searches are timed. Then the searches of a wave of
+# complete), so no preparation runs while searches are timed. e1 and e2 then time the offline
+# cost of one label set per dataset (scripts/offline.sh, nothing else running): NSG build, pure
+# HNSW and HNSW + phi-MST builds over X (single thread), phi-AMST and SimJoin tree, file sizes
+# -> results/<ds>/[<set>/]offline.txt. Tree lengths against the exact MST are not redone here
+# (OFFLINE_EMST=0; they do not depend on the machine). Then the searches of a wave of
 # datasets run together in one pool of JOBS (default 16) processes; a1 runs GloVe angular last.
 # Results go where ./run.sh <n> puts them (results/<ds>/...); this log: results/extra_<id>.log.
 set -uo pipefail
@@ -19,9 +23,9 @@ ID=${1:-}
 FJOIN=hnsw_reuse_top,nsg_reuse_top
 ABL=hnsw_kruskal_parent,hnsw_phi_parent,hnsw_kruskal_top,nsg_kruskal_parent,nsg_phi_parent,nsg_kruskal_top
 case $ID in
-  e1) export METHODS=$FJOIN KS=100;    WAVES=("7 1") ;;
-  e2) export METHODS=$FJOIN KS=100;    WAVES=("8 4 11 10 5 2") ;;
-  a1) export METHODS=$ABL   KS=10,100; WAVES=("8 1 2 4 11 10 5" "7") ;;
+  e1) export METHODS=$FJOIN KS=100;    WAVES=("7 1");             OFFLINE=("7 C10") ;;
+  e2) export METHODS=$FJOIN KS=100;    WAVES=("8 4 11 10 5 2");   OFFLINE=("8 C10" "4 C10" "11 C10" "10 c0.3" "2") ;;
+  a1) export METHODS=$ABL   KS=10,100; WAVES=("8 1 2 4 11 10 5" "7"); OFFLINE=() ;;
   *) echo "usage: ./run.sh e1 | e2 | a1" >&2; exit 2 ;;
 esac
 export JOBS=${JOBS:-16}
@@ -36,6 +40,11 @@ for w in "${WAVES[@]}"; do for ds in $w; do
   echo "$(ts) prepare dataset $ds (progress: results/<dataset>/logs/run.log)"
   env $(envof "$ds") PREP_ONLY=1 ./run.sh "$ds" > /dev/null || { echo "$(ts) preparation of dataset $ds FAILED"; exit 1; }
 done; done
+for o in ${OFFLINE[@]+"${OFFLINE[@]}"}; do
+  read -r ods osub <<< "$o"
+  echo "$(ts) offline timing of dataset $ods ${osub:-}"
+  OFFLINE_EMST=0 scripts/offline.sh $ods ${osub:-} > /dev/null 2>&1 || echo "$(ts) offline timing of $ods FAILED (see results/<dataset>/.../offline.txt)"
+done
 export SHARED_POOL=$PWD/work/.pool_$ID
 fail=0
 for w in "${WAVES[@]}"; do
