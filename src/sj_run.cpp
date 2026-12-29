@@ -17,7 +17,7 @@
  *   nsg_reuse    phi-AMST order (tree of that filter); seeds = combo; two-hop on NSG
  *   vbase        VBASE (relaxed monotonicity) on HNSW, term_cond = 50
  *   vbase_tc<N>  the same with term_cond = N (run at ef = k)
- *   nsg_simjoin_post   SimJoin on NSG: Kruskal tree on the exact 100-NN graph
+ *   nsg_simjoin_post   SimJoin on NSG: Kruskal tree on the edges of X's NSG
  *                (+ y0 edges), seeds = the parent's results only, unfiltered
  *                NSG search (pool L=ef), keep the first k passers. A child of y0,
  *                or of a parent without results, runs nsg_post (fresh_fallback).
@@ -25,7 +25,8 @@
  *                but every ancestor contributes only its first SEED_TOP (10) results, nearest
  *                first (y0 as parent: its first SEED_TOP). At k = 10 this equals hnsw_reuse.
  *   Ablation (tree x seeds; all two-hop, same code path as the reuse methods):
- *     <g>_kruskal_parent   SimJoin's tree (kruskal_nsg.tree), the parent's results only
+ *     <g>_kruskal_parent   SimJoin's tree (Kruskal over the graph's own edges: kruskal_hnsw.tree =
+ *                          HNSW level 0, kruskal_nsg.tree = NSG), the parent's results only
  *     <g>_phi_parent       phi-tree (phi-MST / phi-AMST), the parent's results only
  *     <g>_kruskal_top      SimJoin's tree, multi-ancestor top-result seeds
  *     (<g>_reuse_top is the fourth cell: phi-tree + multi-ancestor top-result seeds)
@@ -154,11 +155,15 @@ int main(int argc, char** argv) {
         if (hy.index.getExternalLabel((tableint)i) != i) { fprintf(stderr, "internal id != row\n"); return 1; }
     sj::NSG g = sj::load_nsg(data + "/index/nsg.nsg", ny);
     std::map<std::string, sj::Tree> trees;   // the reuse trees of the current filter, by file name
-    sj::Tree tk;                        // SimJoin's tree (label-independent)
+    sj::Tree tk, tkh;                   // SimJoin's trees (label-independent): over NSG / HNSW level-0 edges
     for (const std::string& m : methods) {
         std::string b, suf; split_method(m, &b, &suf);
-        if ((m == "nsg_simjoin_post" || seeding_of(b).kruskal) && tk.parent.empty() && !tk.load(data + "/trees/kruskal_nsg.tree")) {
+        const Seeding s = seeding_of(b);
+        if ((m == "nsg_simjoin_post" || (s.kruskal && s.nsg)) && tk.parent.empty() && !tk.load(data + "/trees/kruskal_nsg.tree")) {
             fprintf(stderr, "missing tree kruskal_nsg\n"); return 1;
+        }
+        if (s.kruskal && !s.nsg && tkh.parent.empty() && !tkh.load(data + "/trees/kruskal_hnsw.tree")) {
+            fprintf(stderr, "missing tree kruskal_hnsw (self-join only)\n"); return 1;
         }
     }
     auto fn = hy.space.get_dist_func(); void* prm = hy.space.get_dist_func_param();
@@ -223,7 +228,7 @@ int main(int argc, char** argv) {
                     const Seeding sm = seeding_of(bm);
                     const bool reuse = sm.tree || bm == "nsg_simjoin_post";
                     const std::string tf = tree_file(meth);
-                    const sj::Tree* T = !tf.empty() ? &trees.at(tf) : (bm == "nsg_simjoin_post" || sm.kruskal) ? &tk : nullptr;
+                    const sj::Tree* T = !tf.empty() ? &trees.at(tf) : (bm == "nsg_simjoin_post" || (sm.kruskal && sm.nsg)) ? &tk : sm.kruskal ? &tkh : nullptr;
                     const size_t lim = sm.top ? std::min(SEED_TOP, k) : k;   // results taken per ancestor
                     const std::vector<int>& order = T ? T->order : nat;
                     std::fill(WN.begin(), WN.end(), 0);

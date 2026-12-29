@@ -38,12 +38,16 @@
  *   Because selectivity is filter-specific, eq and neq get separate trees; they
  *   differ only in y0's children.
  *
- * Stage "kruskal"   (needs gt/knn100.* and the NSG index)
+ * Stage "kruskal"   (needs X's NSG index)
  *   SimJoin's own window order (simjoin_core.h build_window_order), on NSG's
- *   side: Kruskal over the exact 100-NN graph plus an edge (i, y0) of weight
- *   d(x_i, y0) for EVERY i, rooted at y0 = the NSG navigating node. Labels are
- *   not used. A child of y0 runs an independent query.
+ *   side: Kruskal over the edges of X's NSG (the proximity graph SimJoin's MST is
+ *   built from; the original takes HNSW level 0) plus an edge (i, y0) of weight
+ *   d(x_i, y0) for EVERY i, rooted at y0 = the navigating node of the search NSG.
+ *   Labels are not used. A child of y0 runs an independent query.
  *     -> trees/kruskal_nsg.tree
+ *   Self-join only, for the HNSW ablation cells: SimJoin's original tree, Kruskal over the
+ *   level-0 edges of X's HNSW plus an edge (i, y0) for every i, y0 = the HNSW entry point.
+ *     -> trees/kruskal_hnsw.tree
  *
  * Two-set join (YBASE YATTR given; X = BASE are the probes, Y = YBASE the data).
  * The trees are over X, the search graphs over Y, y0 is a Y point:
@@ -53,8 +57,9 @@
  *            = its ANNS on the Y index (descent + beam Y0_EF).
  *   nsg      phi-AMST on X's exact 100-NN graph (WORK/gtx); y0 = the navigating
  *            node of the NSG over Y; y0win = its GitHub NSG search on Y (L = Y0_EF).
- *   kruskal  Kruskal over X's exact 100-NN graph + an edge (x_i, y0) of weight
- *            d(x_i, y0) for every i, y0 = the Y NSG's navigating node.
+ *   kruskal  Kruskal over the edges of X's own NSG (index/nsg_x.nsg, built from
+ *            WORK/gtx) + an edge (x_i, y0) of weight d(x_i, y0) for every i,
+ *            y0 = the Y NSG's navigating node.
  *   Forced children: the Y0_FORCE nodes with the highest selectivity among
  *   y0's exact Y0_K nearest X points; selectivity counts Y's labels.
  *
@@ -90,7 +95,7 @@
  *                   skipped with OFFLINE_BUILD=0; OFFLINE_BUILD_ONLY=1 stops after it.
  *                   The phi-MST takes its candidates from HNSW's own insertion search
  *                   (sj_fused.h); OFFLINE_PHIMST_SEARCH=1 times the extra-search variant
- *   OFFLINE_TREES   phi-AMST and SimJoin Kruskal tree from X's kNN graph (loading excluded)
+ *   OFFLINE_TREES   phi-AMST from X's kNN graph, SimJoin's Kruskal tree from X's NSG (loading excluded)
  *   OFFLINE_EMST    the exact Euclidean MST of X (sj_emst.h)
  *   OFFLINE_TREE    every tree file in WORK/trees: total L2 length against the exact MST of
  *                   X + {y0} (the node set of the tree); both skipped with OFFLINE_EMST=0
@@ -371,6 +376,14 @@ int main(int argc, char** argv) {
         return r;
     };
     const std::string kdir = self ? "/gt/" : "/gtx/";   // X's own exact 100-NN graph
+    const std::string xnsg = work + (self ? "/index/nsg.nsg" : "/index/nsg_x.nsg");   // X's own NSG
+    // SimJoin's MST input: the (undirected) edges of X's NSG, weight = distance
+    auto nsg_edges = [&](const sj::NSG& gx, std::vector<sj::Edge>& E) {
+        E.reserve(E.size() + gx.nbr.size() + n);
+        for (uint32_t u = 0; u < gx.n; u++)
+            for (const uint32_t* p = gx.begin(u), *e = p + gx.deg(u); p < e; p++)
+                if (*p != u) E.push_back({fn(X + (size_t)u * d, X + (size_t)*p * d, prm), (int)u, (int)*p});
+    };
     // phi-MST builder. Default: from HNSW's own insertion candidates (no extra search).
     // PHIMST_SEARCH=1: the earlier variant with one extra efC search before each insertion.
     auto build_phimst = [&](const std::vector<float>& cv, bool extra_search,
@@ -486,17 +499,30 @@ int main(int argc, char** argv) {
         sj::NSG g = sj::load_nsg(work + "/index/nsg.nsg", ny);
         const int y0 = (int)g.ep;
         std::vector<sj::Edge> E;
-        {
-            size_t kn, kk, kn2, kk2;
-            std::vector<int> KI = sj::read_vecs<int>(work + kdir + "knn100.ivecs", &kn, &kk);
-            std::vector<float> KD = sj::read_vecs<float>(work + kdir + "knn100.fvecs", &kn2, &kk2);
-            if (kn != n || kn2 != n || kk != kk2) { fprintf(stderr, "knn graph shape mismatch\n"); return 1; }
-            E.reserve(n * kk + n);
-            for (size_t v = 0; v < n; v++)
-                for (size_t r = 0; r < kk; r++) {
-                    int u = KI[v * kk + r];
-                    if (u >= 0) E.push_back({KD[v * kk + r], (int)v, u});
-                }
+        if (self) nsg_edges(g, E);
+        else nsg_edges(sj::load_nsg(xnsg, n), E);
+        printf("SimJoin MST input: %zu directed edges of X's NSG (%s)\n", E.size(), xnsg.c_str());
+        if (self) {   // SimJoin's original tree on HNSW: Kruskal over X's HNSW level-0 edges
+            bench::HnswIndex hx(d, n, M, EFC);
+            hx.index.loadIndex(hpath, &hx.space, n);
+            std::vector<sj::Edge> EH;
+            for (tableint u = 0; u < (tableint)n; u++) {   // internal id == row (checked when built)
+                unsigned int* l0 = (unsigned int*)hx.index.get_linklist0(u);
+                const int sz = hx.index.getListCount((hnswlib::linklistsizeint*)l0);
+                const tableint* nb = (const tableint*)(l0 + 1);
+                for (int i = 0; i < sz; i++)
+                    if (nb[i] != u) EH.push_back({fn(X + (size_t)u * d, X + (size_t)nb[i] * d, prm), (int)u, (int)nb[i]});
+            }
+            const int y0h = (int)hx.index.enterpoint_node_;
+            printf("SimJoin MST input (HNSW): %zu directed level-0 edges of X's HNSW, y0 = entry point %d\n", EH.size(), y0h);
+            const float* yh = X + (size_t)y0h * d;
+            for (size_t i = 0; i < n; i++) EH.push_back({fn(X + i * d, yh, prm), (int)i, (int)n});
+            sj::KruskalStats ksh;
+            sj::Tree th = sj::kruskal_tree(EH, n, y0h, {}, &ksh);
+            th.save(work + "/trees/kruskal_hnsw.tree");
+            print_tree("kruskal_hnsw", "any", th, ksh, describe(th, same_of(0), X, d, fn, prm));
+        } else {
+            printf("two-set join: X's HNSW is not kept, so no kruskal_hnsw tree (only the HNSW ablation cells use it)\n");
         }
         const float* yv = Y + (size_t)y0 * d;
         for (size_t i = 0; i < n; i++) E.push_back({fn(X + i * d, yv, prm), (int)i, (int)n});
@@ -552,9 +578,10 @@ int main(int argc, char** argv) {
             }
             sj::KruskalStats ks; sj::Tree t = sj::kruskal_tree(E0, n, (int)g.ep, {}, &ks);
             const double t_amst = bench::elapsed() - tb;
+            const sj::NSG gxl = self ? sj::NSG() : sj::load_nsg(xnsg, n);   // loading excluded
             tb = bench::elapsed();
-            std::vector<sj::Edge> E; E.reserve(n * kk + n);
-            for (size_t v = 0; v < n; v++) for (size_t r = 0; r < kk; r++) { int u = KI[v * kk + r]; if (u >= 0) E.push_back({KD[v * kk + r], (int)v, u}); }
+            std::vector<sj::Edge> E;
+            nsg_edges(self ? g : gxl, E);
             const float* yv = Y + (size_t)g.ep * d;
             for (size_t i = 0; i < n; i++) E.push_back({fn(X + i * d, yv, prm), (int)i, (int)n});
             sj::KruskalStats ks2; sj::Tree t2 = sj::kruskal_tree(E, n, (int)g.ep, {}, &ks2);

@@ -134,7 +134,9 @@ over Y: HNSW, NSG (from Y's exact 100-NN graph) and the ACORN-1 index. The join 
 over X:
 
 - φ-MST: a separate HNSW insertion pass over X. Only its φ-MST is kept, not the graph.
-- φ-AMST and SimJoin's Kruskal tree: X's exact 100-NN graph.
+- φ-AMST: X's exact 100-NN graph.
+- SimJoin's Kruskal tree: the edges of X's own NSG (`index/nsg_x.nsg`, built from X's exact
+  100-NN graph).
 
 y0 is a Y point: the entry point of the Y HNSW, or the navigating node of the Y NSG. Its
 "results", which y0's children start from, are its ANNS on that Y graph. Its forced children
@@ -205,8 +207,8 @@ init: the two-hop search starts on the bottom layer from the union of three resu
 
 A probe with none of these falls back to the fresh ACORN-1 query (counted in `fresh_fallback`).
 
-**SimJoin (3).** The tree is a plain Kruskal MST over the exact 100-NN graph plus an edge from every
-point to y0 (the NSG navigating node); labels are not used, and the y0 rule below does not apply.
+**SimJoin (3).** The tree is a plain Kruskal MST over the edges of X's NSG (SimJoin builds its MST
+from the proximity graph) plus an edge from every point to y0 (the NSG navigating node); labels are not used, and the y0 rule below does not apply.
 Children of y0, and of parents without results, run `nsg_post` (counted in `fresh_fallback`).
 
 **φ-MST (HNSW).** The tree is built during HNSW construction. Before each insertion, one efC
@@ -331,10 +333,13 @@ tail -n 4 results/*/logs/run.log results/*/*/logs/run.log 2>/dev/null   # per-da
   k = 10 the first 10 results are all of them, so the method equals `hnsw_reuse` / `nsg_reuse`,
   which the earlier runs already have. e1: datasets 7 and 1; e2: 8, 4, 11, 10, 5 (c = 0.2) and 2.
 - **a1: the ablation**, k = 10 and 100, on dataset 3 only (GloVe1.2M, VecBench labels). Order
-  tree {SimJoin's Kruskal MST over the exact 100-NN graph, φ-tree} × seeds {the parent's results,
+  tree {SimJoin's Kruskal MST over the search graph's own edges (HNSW level 0, or NSG), φ-tree}
+  × seeds {the parent's results,
   multi-ancestor top results}, on HNSW (φ-MST) and on NSG (φ-AMST), all with the same two-hop
   search. All four cells per graph run on the same machine: `<g>_kruskal_parent` (SimJoin's tree
-  and seeds), `<g>_phi_parent`, `<g>_kruskal_top` and `<g>_reuse_top` (FJoin).
+  and seeds), `<g>_phi_parent`, `<g>_kruskal_top` and `<g>_reuse_top` (FJoin). a2 is the same on
+  dataset 12. Kruskal cells from before 2026-12-30 used a tree over the exact 100-NN graph; a1/a2
+  move them once to `results/<dataset>/raw_kruskal_knn/` and run them again.
 
 Every dataset is prepared first, one at a time with all threads (nothing is redone where
 `work/<dataset>` is complete). e1 and e2 then time the offline cost of one label set per dataset
@@ -417,7 +422,7 @@ scripts/prepare.sh      ground truth, HNSW + φ-MST, NSG, φ-AMST (+ y0), Kruska
 scripts/experiments.sh  the search grid: 81 independent units, JOBS processes at a time
 src/sj_common.h         tree format, Kruskal (with forced y0 children), NSG loader + search port, NSG two-hop
 src/sj_gt.cpp           exact ground truth (knn100, eq, neq) + NSG input graph
-src/sj_build.cpp        stage hnsw: HNSW + φ-MST + y0; stage nsg: φ-AMST + y0; stage kruskal: SimJoin tree
+src/sj_build.cpp        stage hnsw: HNSW + φ-MST + y0; stage nsg: φ-AMST + y0; stage kruskal: SimJoin trees (NSG / HNSW level-0 edges)
 src/sj_run.cpp          all methods except ACORN-1
 src/sj_acorn.cpp        the original ACORN-1: index build + search
 third_party/hnswlib     hnswlib (Apache-2.0), unmodified
