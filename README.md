@@ -24,7 +24,7 @@ the k nearest y in Y with label(y) = label(x).
 ./run.sh 12a    # GloVe1.2M  ANGULAR with VecBench's labels, self-join, part 1 (VBASE + SimJoin); 12b: the rest
 ./run.sh e1     # extra: FJoin with top-result seeds, k = 100, on 7 and 1
 ./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
-./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2) on 3 (GloVe, VecBench labels)
+./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2, NSG) on 3 (GloVe, VecBench labels)
 ./run.sh a2     # extra: the same ablation on 12 (GloVe angular, VecBench labels)
 ```
 
@@ -196,7 +196,7 @@ y0 rule described below differ.
 | 6 | `nsg_reuse` | reuse + combo + two-hop on NSG, φ-AMST order |
 | 7 | `vbase`, `vbase_tc1` | VBASE (relaxed monotonicity) on HNSW, one method and one curve: `vbase` rows use the default term_cond = 50, `vbase_tc1` rows are the same search with term_cond = 1, its minimum latency |
 | 8 | `hnsw_reuse_top`, `nsg_reuse_top` | FJoin with top-result seeds: as 5 and 6, but each ancestor gives only its first 10 results (extra runs e1, e2) |
-| – | `hnsw_kruskal_parent`, `hnsw_phi_parent`, `hnsw_kruskal_top` (and `nsg_`) | ablation cells (extra run a1; see *Extra runs*) |
+| – | `nsg_kruskal_parent`, `nsg_phi_parent`, `nsg_kruskal_top` | ablation cells (extra runs a1, a2; see *Extra runs*); `hnsw_` versions exist but are not run |
 
 **Reuse + combo (5, 6).** Probes run in BFS order of the tree. There is no descent and no fresh
 init: the two-hop search starts on the bottom layer from the union of three result sets:
@@ -304,7 +304,7 @@ Three servers, one command each (any order; each prepares its own copy of the da
 ```bash
 JOBS=16 nohup ./run.sh 12a > /dev/null 2>&1 &    # VBASE (term_cond 50 and 1) + SimJoin
 JOBS=16 nohup ./run.sh 12b > /dev/null 2>&1 &    # ACORN-1, both post-filters, FJoin (all-results seeds)
-nohup ./run.sh a2 > /dev/null 2>&1 &             # the ablation + FJoin with top-result seeds (JOBS 16 by default)
+nohup ./run.sh a2 > /dev/null 2>&1 &             # the ablation on NSG (JOBS 16 by default)
 tail -f results/glove_ang_vb/logs/run.log
 ```
 
@@ -313,8 +313,9 @@ VecBench's README lists GloVe as cosine, while its configuration files index it 
 so squared L2 ranks exactly like cosine). Labels, grid and phi are dataset 3's, k = 10 and 100.
 `./run.sh 12` would run 12a and 12b together. Estimates from dataset 3's search times: 12a about
 490 single-thread hours, bounded by its longest search (VBASE k = 10 ef = 160, about 54 h), so
-about 2.3 days; 12b about 260 h, longest search about 31 h, so about 1.3 days; a2 about 200 h,
-longest about 13 h, so about half a day. All write to `results/glove_ang_vb/raw/` on their server.
+about 2.3 days; 12b about 260 h, longest search about 31 h, so about 1.3 days; a2 (NSG only, from
+a1's times) about 160 h, longest about 13 h, so about half a day; after a restart only the two
+Kruskal cells run again, about 85 h, still bounded by the longest search. All write to `results/glove_ang_vb/raw/` on their server.
 
 ### Extra runs (e1, e2, a1)
 
@@ -332,12 +333,11 @@ tail -n 4 results/*/logs/run.log results/*/*/logs/run.log 2>/dev/null   # per-da
   The two-hop search expands from there, so no extra expansion is needed. Only k = 100 runs: at
   k = 10 the first 10 results are all of them, so the method equals `hnsw_reuse` / `nsg_reuse`,
   which the earlier runs already have. e1: datasets 7 and 1; e2: 8, 4, 11, 10, 5 (c = 0.2) and 2.
-- **a1: the ablation**, k = 10 and 100, on dataset 3 only (GloVe1.2M, VecBench labels). Order
-  tree {SimJoin's Kruskal MST over the search graph's own edges (HNSW level 0, or NSG), φ-tree}
-  × seeds {the parent's results,
-  multi-ancestor top results}, on HNSW (φ-MST) and on NSG (φ-AMST), all with the same two-hop
-  search. All four cells per graph run on the same machine: `<g>_kruskal_parent` (SimJoin's tree
-  and seeds), `<g>_phi_parent`, `<g>_kruskal_top` and `<g>_reuse_top` (FJoin). a2 is the same on
+- **a1: the ablation**, k = 10 and 100, on dataset 3 only (GloVe1.2M, VecBench labels). NSG only,
+  since SimJoin builds its MST from NSG: order tree {SimJoin's Kruskal MST over the NSG's edges,
+  φ-AMST} × seeds {the parent's results, multi-ancestor top results}, all with the same two-hop
+  search. All four cells run on the same machine: `nsg_kruskal_parent` (SimJoin's tree and
+  seeds), `nsg_phi_parent`, `nsg_kruskal_top` and `nsg_reuse_top` (FJoin (NSG)). a2 is the same on
   dataset 12. Kruskal cells from before 2026-12-30 used a tree over the exact 100-NN graph; a1/a2
   move them once to `results/<dataset>/raw_kruskal_knn/` and run them again.
 

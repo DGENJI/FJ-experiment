@@ -6,12 +6,12 @@
 #           e2: 8 (SIFT, C = 5, 10, 20), 4 (DEEP, C = 5, 10, 20), 11 (T2I, C = 5, 10, 20),
 #               10 (YFCC |a(y) - a(x)| < c, c = 0.3, 0.5), 5 (YFCC a(x) < a(y), c = 0.2), 2 (GIST, VecBench)
 #   a1      the ablation, k = 10 and 100, on dataset 3 only (GloVe1.2M raw, VecBench labels):
-#           tree {SimJoin's Kruskal MST, phi-tree} x seeds {parent's results, multi-ancestor top
-#           results}, on HNSW and NSG -- all four cells, so the 2 x 2 comes from one machine:
-#           <g>_kruskal_parent, <g>_phi_parent, <g>_kruskal_top, <g>_reuse_top (= FJoin).
+#           tree {SimJoin's Kruskal MST, phi-AMST} x seeds {parent's results, multi-ancestor top
+#           results}, on NSG only (SimJoin builds its MST from NSG) -- all four cells, so the
+#           2 x 2 comes from one machine: nsg_kruskal_parent, nsg_phi_parent, nsg_kruskal_top,
+#           nsg_reuse_top (= FJoin (NSG)).
 #   a2      the same ablation on dataset 12 (GloVe1.2M ANGULAR, VecBench labels)
-#           SimJoin's tree in the ablation = Kruskal over the search graph's own edges (HNSW
-#           level 0 / NSG), as in SimJoin. Kruskal cells from before that fix (tree over the
+#           SimJoin's tree in the ablation = Kruskal over the NSG's own edges, as in SimJoin. Kruskal cells from before that fix (tree over the
 #           exact 100-NN graph) are moved once to results/<ds>/raw_kruskal_knn/ and run again.
 # Every dataset is prepared first, one at a time with all threads (skipped where work/<ds> is
 # complete), so no preparation runs while searches are timed. e1 and e2 then time the offline
@@ -25,12 +25,12 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 ID=${1:-}
 FJOIN=hnsw_reuse_top,nsg_reuse_top
-ABL=hnsw_kruskal_parent,hnsw_phi_parent,hnsw_kruskal_top,nsg_kruskal_parent,nsg_phi_parent,nsg_kruskal_top
+ABL=nsg_kruskal_parent,nsg_phi_parent,nsg_kruskal_top,nsg_reuse_top   # NSG only; the 4th cell is FJoin (NSG)
 case $ID in
   e1) export METHODS=$FJOIN KS=100;    WAVES=("7 1");             OFFLINE=("7 C10") ;;
   e2) export METHODS=$FJOIN KS=100;    WAVES=("8 4 11 10 5 2");   OFFLINE=("8 C10" "4 C10" "11 C10" "10 c0.3" "2") ;;
-  a1) export METHODS=$ABL,$FJOIN KS=10,100; WAVES=("3"); OFFLINE=(); ABL_RES=results/glove ;;
-  a2) export METHODS=$ABL,$FJOIN KS=10,100; WAVES=("12"); OFFLINE=(); ABL_RES=results/glove_ang_vb ;;
+  a1) export METHODS=$ABL KS=10,100; WAVES=("3"); OFFLINE=(); ABL_RES=results/glove ;;
+  a2) export METHODS=$ABL KS=10,100; WAVES=("12"); OFFLINE=(); ABL_RES=results/glove_ang_vb ;;
   *) echo "usage: ./run.sh e1 | e2 | a1 | a2" >&2; exit 2 ;;
 esac
 export JOBS=${JOBS:-16}

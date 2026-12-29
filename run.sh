@@ -14,7 +14,7 @@
 #   ./run.sh 12a    # GloVe1.2M ANGULAR with VecBench's labels, part 1: VBASE + SimJoin (12b: the rest; 12: both)
 #   ./run.sh e1     # extra: FJoin with top-result seeds, k = 100, on 7 and 1
 #   ./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
-#   ./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2) on 3 (GloVe, VecBench labels) (scripts/extra.sh)
+#   ./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2, NSG) on 3 (GloVe, VecBench labels) (scripts/extra.sh)
 #   ./run.sh a2     # extra: the same ablation on 12 (GloVe angular, VecBench labels)
 # Steps: build -> fetch + verify vectors -> ground truth, HNSW + phi-MST, NSG,
 # phi-AMST, Kruskal tree, ACORN-1 index -> the searches (eq; k x method x ef).
