@@ -11,10 +11,11 @@
 #   ./run.sh 9      # DEEP X ⋈ Y, only the label set C = 20 (dataset 4 = C = 5, 10, 20)
 #   ./run.sh 10     # YFCC X ⋈ Y, filter |a(y) - a(x)| < c, c = 0.3 and 0.5
 #   ./run.sh 11     # Text-to-Image X ⋈ Y (two 1,000,000 x 200 slices, inner product), C = 5, 10, 20
-#   ./run.sh 12     # GloVe1.2M ANGULAR with VecBench's labels: baselines, FJoin and the ablation in one run
+#   ./run.sh 12a    # GloVe1.2M ANGULAR with VecBench's labels, part 1: VBASE + SimJoin (12b: the rest; 12: both)
 #   ./run.sh e1     # extra: FJoin with top-result seeds, k = 100, on 7 and 1
 #   ./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
 #   ./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2) on 3 (GloVe, VecBench labels) (scripts/extra.sh)
+#   ./run.sh a2     # extra: the same ablation on 12 (GloVe angular, VecBench labels)
 # Steps: build -> fetch + verify vectors -> ground truth, HNSW + phi-MST, NSG,
 # phi-AMST, Kruskal tree, ACORN-1 index -> the searches (eq; k x method x ef).
 # DEEP is a two-set join (probes X, data Y; trees over X, search graphs over Y). It runs
@@ -30,13 +31,13 @@
 #      DATA_SRC (dir or user@host:/dir that already holds the vectors).
 set -euo pipefail
 cd "$(dirname "$0")"
-case "${1:-}" in e1|e2|a1) exec scripts/extra.sh "$1" ;; esac
-[ $# -eq 1 ] || { sed -n '2,17p' "$0"; exit 2; }
+case "${1:-}" in e1|e2|a1|a2) exec scripts/extra.sh "$1" ;; esac
+[ $# -eq 1 ] || { sed -n '2,18p' "$0"; exit 2; }
 source scripts/datasets.sh
 ds_select "$1"
 export FILTERS=${FILTERS:-$DS_FILTER}            # eq; YFCC: lt (5) or gt (6)
 [ -n "$DS_SIMC" ] && export SIM_C=${SIM_C:-$DS_SIMC}
-[ -n "$DS_METHODS" ] && export METHODS=${METHODS:-$DS_METHODS}   # 12: every method of the paper
+[ -n "$DS_METHODS" ] && export METHODS=${METHODS:-$DS_METHODS}   # 12a / 12b: its half of the methods
 [ -n "$DS_VBK100" ] && export VBASE_K100=${VBASE_K100:-$DS_VBK100}   # 7, 8: VBASE at k = 100 over all five ef
 RES=results/$DS; W=work/$DS
 mkdir -p "$RES/logs" "$W"

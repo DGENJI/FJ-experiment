@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Extra runs over several datasets, started as ./run.sh e1 | e2 | a1:
+# Extra runs over several datasets, started as ./run.sh e1 | e2 | a1 | a2:
 #   e1, e2  FJoin with top-result seeds (hnsw_reuse_top, nsg_reuse_top), k = 100 only (at
 #           k = 10 the method equals hnsw_reuse / nsg_reuse, which other servers already ran)
 #           e1: 7 (GloVe angular, C = 5, 10, 20), 1 (SIFT, VecBench labels)
@@ -9,6 +9,7 @@
 #           tree {SimJoin's Kruskal MST, phi-tree} x seeds {parent's results, multi-ancestor top
 #           results}, on HNSW and NSG -- all four cells, so the 2 x 2 comes from one machine:
 #           <g>_kruskal_parent, <g>_phi_parent, <g>_kruskal_top, <g>_reuse_top (= FJoin).
+#   a2      the same ablation on dataset 12 (GloVe1.2M ANGULAR, VecBench labels)
 # Every dataset is prepared first, one at a time with all threads (skipped where work/<ds> is
 # complete), so no preparation runs while searches are timed. e1 and e2 then time the offline
 # cost of one label set per dataset (scripts/offline.sh, nothing else running): NSG build, pure
@@ -26,7 +27,8 @@ case $ID in
   e1) export METHODS=$FJOIN KS=100;    WAVES=("7 1");             OFFLINE=("7 C10") ;;
   e2) export METHODS=$FJOIN KS=100;    WAVES=("8 4 11 10 5 2");   OFFLINE=("8 C10" "4 C10" "11 C10" "10 c0.3" "2") ;;
   a1) export METHODS=$ABL,$FJOIN KS=10,100; WAVES=("3"); OFFLINE=() ;;
-  *) echo "usage: ./run.sh e1 | e2 | a1" >&2; exit 2 ;;
+  a2) export METHODS=$ABL,$FJOIN KS=10,100; WAVES=("12"); OFFLINE=() ;;
+  *) echo "usage: ./run.sh e1 | e2 | a1 | a2" >&2; exit 2 ;;
 esac
 export JOBS=${JOBS:-16}
 envof() { [ "$1" = 5 ] && echo "SIM_C=0.2"; true; }   # YFCC a(x) < a(y): only FJoin's c of the paper figure
