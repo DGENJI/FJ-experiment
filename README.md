@@ -21,6 +21,7 @@ the k nearest y in Y with label(y) = label(x).
 ./run.sh 9      # DEEP       X ⋈ Y, only the label set C = 20
 ./run.sh 10     # YFCC       X ⋈ Y, filter |a(y) − a(x)| < c, c = 0.3 and 0.5
 ./run.sh 11     # T2I        X ⋈ Y, 1,000,000 x 200 each (rows 0–1M and 1M–2M of Text-to-Image-10M), inner product, C = 5, 10, 20
+./run.sh 12     # GloVe1.2M  ANGULAR with VecBench's labels, self-join: baselines, FJoin and the ablation in one run
 ./run.sh e1     # extra: FJoin with top-result seeds, k = 100, on 7 and 1
 ./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
 ./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2) on 3 (GloVe, VecBench labels)
@@ -36,6 +37,9 @@ two-set join with inner-product distance; see the sections below.
 
 Datasets 7 and 8 are self-joins with the uniform labels of the SIFT1M / GloVe1.2M study
 (C = 5, 10, 20, one complete experiment per C); see *GloVe angular and SIFT uniform* below.
+
+Dataset 12 is dataset 3 on angular GloVe (dataset 7's unit-length vectors) with dataset 3's
+VecBench labels, and runs every method of the paper at once; see *GloVe angular, VecBench labels* below.
 
 One command per dataset does everything: build, fetch and verify the vectors, prepare,
 run all searches. Re-running the same command resumes where it stopped: vectors, prepared data
@@ -67,6 +71,7 @@ checks their md5 against the exact files these experiments were designed on:
 | 3 | GloVe | `http://downloads.cs.stanford.edu/nlp/data/glove.twitter.27B.zip`, 200-d file → fvecs (zip md5 `2d4ef08e896a46cd1bacedd0be5d0e75`) | `7cca61133aad78c43aa92d9990c16c72` |
 | 7 | GloVe angular | dataset 3's file with every vector scaled to unit length (`scripts/normalize_fvecs.py`, pure Python, deterministic; reuses `data/vectors/glove1.2m_base.fvecs` when dataset 3 ran on that server) | `10965b0404f91c005d1129a7303c0602` |
 | 8 | SIFT uniform | dataset 1's file (shared) | `469e2c5345fa5c655db16305970e0b42` |
+| 12 | GloVe angular, VecBench labels | dataset 7's file (shared) | `10965b0404f91c005d1129a7303c0602` |
 | 11 | T2I | first 2,000,000 rows of `https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I/base.10M.fbin` (200-d, inner product; HTTP range request, 1.6 GB; md5 of that part `7e9f2bfb28b532b969ab7d04f50fe1a4`), split into X and Y like DEEP, converted by `scripts/t2i_to_fvecs.py` (see below) → two 201-d fvecs | X `6a0e62b84c87c500a83a7c1afdb22ac6`, Y `c3154559ada0f3ca16367e74d2b2c7c5` |
 | 10 | YFCC | the files of datasets 5 and 6 | as 5, 6 |
 | 5, 6 | YFCC | first 2,000,000 rows of Big-ANN `https://dl.fbaipublicfiles.com/billion-scale-ann-benchmarks/yfcc100M/base.10M.u8bin` (192-d uint8 CLIP; HTTP range request, 384 MB; md5 of that part `e2cc256c03563b769ea4d712f41864ad`), split into X and Y like DEEP → two float32 fvecs | X `88dba620d0da7926b00bb9d52c225da4`, Y `80036c5b694ebab33f43e352b97ed668` |
@@ -287,6 +292,24 @@ grep "already done" results/sift/logs/run.log | tail -n 1           # units kept
 awk 'FNR == 2' results/sift/raw/eq_*.csv | wc -l                    # rows on disk
 pkill -f run.sh; pkill -f experiments.sh; pkill "sj_(run|acorn)"    # stop everything
 ```
+
+### GloVe angular, VecBench labels (12)
+
+```bash
+JOBS=16 nohup ./run.sh 12 > /dev/null 2>&1 &
+tail -f results/glove_ang_vb/logs/run.log
+```
+
+VecBench's README lists GloVe as cosine, while its configuration files index it with L2; dataset
+3 follows the configuration files, dataset 12 the cosine reading (vectors scaled to unit length,
+so squared L2 ranks exactly like cosine). Labels, grid and phi are dataset 3's. One run holds all
+16 methods (`DS_METHODS`, k = 10 and 100): the baselines (`vbase`, `vbase_tc1`, `faiss_acorn1`,
+`nsg_simjoin_post`, `nsg_post`, `hnsw_post`), FJoin with all-results seeds (`hnsw_reuse`,
+`nsg_reuse`) and with top-result seeds (`hnsw_reuse_top`, `nsg_reuse_top`), and the a1 ablation
+cells (`<g>_kruskal_parent`, `<g>_phi_parent`, `<g>_kruskal_top`). The longest searches start
+first (VBASE, then the NSG methods). Dataset 3 took about 750 single-thread hours of searches,
+its longest search (VBASE) about 54 h, so with `JOBS=16` expect about 2.5–3 days after the
+preparation (about 2–3 h). Results: `results/glove_ang_vb/raw/`.
 
 ### Extra runs (e1, e2, a1)
 
