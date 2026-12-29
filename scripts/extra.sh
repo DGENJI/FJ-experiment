@@ -37,13 +37,13 @@ export JOBS=${JOBS:-16}
 envof() { [ "$1" = 5 ] && echo "SIM_C=0.2"; true; }   # YFCC a(x) < a(y): only FJoin's c of the paper figure
 mkdir -p results work
 exec 9> "work/.extra_$ID.lock"
-flock -n 9 || { echo "./run.sh $ID is already running in this folder"; exit 1; }
-exec > >(tee -a "results/extra_$ID.log") 2>&1
+flock -n 9 || { echo "./run.sh $ID is already running in this folder"; echo "$(date '+%F %T') ./run.sh $ID not started: already running here (pgrep -af \"extra.sh $ID|run.sh|sj_run|tee\")" >> "results/extra_$ID.log"; exit 1; }
+exec > >(tee -a "results/extra_$ID.log" 9>&-) 2>&1   # 9>&-: only this script holds the lock
 ts() { date '+%F %T'; }
 echo "==== $(ts) extra run $ID: METHODS=$METHODS KS=$KS JOBS=$JOBS waves: ${WAVES[*]/%/ |}"
 for w in "${WAVES[@]}"; do for ds in $w; do
   echo "$(ts) prepare dataset $ds (progress: results/<dataset>/logs/run.log)"
-  env $(envof "$ds") PREP_ONLY=1 ./run.sh "$ds" > /dev/null || { echo "$(ts) preparation of dataset $ds FAILED"; exit 1; }
+  env $(envof "$ds") PREP_ONLY=1 ./run.sh "$ds" > /dev/null 9>&- || { echo "$(ts) preparation of dataset $ds FAILED"; exit 1; }
 done; done
 if [ -n "${ABL_RES:-}" ] && [ ! -f "$ABL_RES/.kruskal2" ]; then   # once: old Kruskal cells aside
   old=$(ls "$ABL_RES"/raw/*_kruskal_*.csv 2>/dev/null | wc -l)
@@ -56,14 +56,14 @@ fi
 for o in ${OFFLINE[@]+"${OFFLINE[@]}"}; do
   read -r ods osub <<< "$o"
   echo "$(ts) offline timing of dataset $ods ${osub:-}"
-  OFFLINE_EMST=0 scripts/offline.sh $ods ${osub:-} > /dev/null 2>&1 || echo "$(ts) offline timing of $ods FAILED (see results/<dataset>/.../offline.txt)"
+  OFFLINE_EMST=0 scripts/offline.sh $ods ${osub:-} > /dev/null 2>&1 9>&- || echo "$(ts) offline timing of $ods FAILED (see results/<dataset>/.../offline.txt)"
 done
 export SHARED_POOL=$PWD/work/.pool_$ID
 fail=0
 for w in "${WAVES[@]}"; do
   echo "$(ts) searches of datasets $w"
   pids=()
-  for ds in $w; do env $(envof "$ds") ./run.sh "$ds" > /dev/null & pids+=($!); sleep 2; done
+  for ds in $w; do env $(envof "$ds") ./run.sh "$ds" > /dev/null 9>&- & pids+=($!); sleep 2; done
   for p in "${pids[@]}"; do wait "$p" || fail=1; done
 done
 [ $fail = 0 ] && echo "==== $(ts) extra run $ID: all done" \
