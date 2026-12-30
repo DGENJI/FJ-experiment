@@ -18,8 +18,10 @@
 #   ./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
 #   ./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2, NSG) on 3 (GloVe, VecBench labels) (scripts/extra.sh)
 #   ./run.sh a2     # extra: the same ablation on 12 (GloVe angular, VecBench labels)
-#   ./run.sh g1     # extra: ablation 2 x 2 x {HNSW, NSG} on 7 C = 10, and datasets 13 + 14 (scripts/extra.sh)
-#   ./run.sh g2     # extra: the same ablation on 7 C = 20, and the NSG ablation on 12 again (all-ancestor seeds)
+#   ./run.sh g1     # extra: ablation 2 x 2 x {HNSW, NSG}, all-ancestor seeds, on 7 C = 10 (scripts/extra.sh)
+#   ./run.sh g2     # extra: the same on 7 C = 20
+#   ./run.sh g3     # extra: the NSG ablation on 12 again (all-ancestor seeds)
+#   ./run.sh g4     # extra: datasets 13 and 14 (every method + the ablation cells)
 # Steps: build -> fetch + verify vectors -> ground truth, HNSW + phi-MST, NSG,
 # phi-AMST, Kruskal tree, ACORN-1 index -> the searches (eq; k x method x ef).
 # DEEP is a two-set join (probes X, data Y; trees over X, search graphs over Y). It runs
@@ -36,8 +38,8 @@
 #      ONLY (run one label set only, e.g. ONLY=C10), RES_TAG (results go to results/<dataset>_<tag>/).
 set -euo pipefail
 cd "$(dirname "$0")"
-case "${1:-}" in e1|e2|a1|a2|g1|g2) exec scripts/extra.sh "$1" ;; esac
-[ $# -eq 1 ] || { sed -n '2,24p' "$0"; exit 2; }
+case "${1:-}" in e1|e2|a1|a2|g1|g2|g3|g4) exec scripts/extra.sh "$1" ;; esac
+[ $# -eq 1 ] || { sed -n '2,26p' "$0"; exit 2; }
 source scripts/datasets.sh
 ds_select "$1"
 [ -n "${ONLY:-}" ] && DS_ONLY=$ONLY                 # one label set only (extra runs)

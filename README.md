@@ -28,11 +28,13 @@ the k nearest y in Y with label(y) = label(x).
 ./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
 ./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2, NSG) on 3 (GloVe, VecBench labels)
 ./run.sh a2     # extra: the same ablation on 12 (GloVe angular, VecBench labels)
-./run.sh g1     # extra: ablation 2 x 2 on HNSW and NSG, all-ancestor seeds: 7 C = 10; and 13, 14
-./run.sh g2     # extra: the same on 7 C = 20; and the NSG ablation on 12 again (all-ancestor seeds)
+./run.sh g1     # extra: ablation 2 x 2 on HNSW and NSG, all-ancestor seeds, on 7 C = 10
+./run.sh g2     # extra: the same on 7 C = 20
+./run.sh g3     # extra: the NSG ablation on 12 again (all-ancestor seeds)
+./run.sh g4     # extra: datasets 13 and 14 (every method + the ablation cells)
 ```
 
-The extra runs are described in *Extra runs* below (g1, g2: *Ablation with all-ancestor seeds*).
+The extra runs are described in *Extra runs* below (g1–g4: *Ablation with all-ancestor seeds*).
 
 Datasets 5 and 6 (YFCC) join two different sets with a **numeric** attribute instead of a label;
 see *YFCC: numeric attribute* below.
@@ -359,12 +361,12 @@ Results go to the usual folders
 (`results/<dataset>/raw/`); the merged `selfjoin_<name>.csv` of a dataset then holds only the
 methods of the last run, so take results from `raw/`.
 
-### Ablation with all-ancestor seeds (g1, g2)
+### Ablation with all-ancestor seeds (g1–g4)
 
-Two servers, one command each:
+Four servers, one command each (one dataset per server, so every 2 x 2 is timed on one machine):
 
 ```bash
-nohup ./run.sh g1 > /dev/null 2>&1 &      # on the other server: g2
+nohup ./run.sh g1 > /dev/null 2>&1 &      # on the others: g2, g3, g4
 tail -f results/extra_g1.log
 ```
 
@@ -375,11 +377,12 @@ uses the same two-hop search; φ-tree + multi-ancestor is FJoin itself (`hnsw_re
 `nsg_reuse`), run again on the same machine so all four cells are timed alike. k = 10 and 100.
 
 - **g1**: dataset 7 (GloVe angular, uniform labels), C = 10 only, HNSW and NSG, 8 cells →
-  `results/glove_angular_abl/C10/`. Datasets 13 and 14 (GloVe 10,000 probes ⋈ GloVe1.2M with
-  VecBench's labels, raw L2 and angular): every method of the paper plus the other six ablation
-  cells, ef at k = 100 up to 1000 → `results/glove_sub/`, `results/glove_ang_sub/`.
-- **g2**: dataset 7, C = 20 only, 8 cells → `results/glove_angular_abl/C20/`. Dataset 12 (GloVe
-  angular, VecBench labels), NSG only, 4 cells → `results/glove_ang_vb_abl/`.
+  `results/glove_angular_abl/C10/`.
+- **g2**: dataset 7, C = 20 only, 8 cells → `results/glove_angular_abl/C20/`.
+- **g3**: dataset 12 (GloVe angular, VecBench labels), NSG only, 4 cells → `results/glove_ang_vb_abl/`.
+- **g4**: datasets 13 and 14 (GloVe 10,000 probes ⋈ GloVe1.2M with VecBench's labels, raw L2 and
+  angular): every method of the paper plus the other six ablation cells, ef at k = 100 up to
+  1000 → `results/glove_sub/`, `results/glove_ang_sub/`.
 
 Datasets 13 and 14 are the setting in which the exploration study saw the attribute-aware tree
 help: X = 10,000 rows of GloVe1.2M sampled uniformly without replacement (seed 12345), each
@@ -390,10 +393,11 @@ HNSW, kept as `work/<dataset>/index/hnsw_x_M32_efc200.bin`.
 
 `ONLY=C10` / `ONLY=C20` (one label set) and `RES_TAG=abl` (results into `results/<dataset>_abl/`,
 apart from earlier runs of the dataset) are set by `scripts/extra.sh`; they work for any
-`./run.sh <n>`. Estimates from the earlier GloVe angular runs: one C of the 8-cell ablation is
-about 190 single-thread hours, the four NSG cells of dataset 12 about 260 h, 13 and 14 a few
-hours each (10,000 probes); with the preparation (about 2–3 h per dataset) g1 takes about a day,
-g2 about a day and a half, each bounded below by its longest search (about 10 h).
+`./run.sh <n>`. Estimates from the earlier GloVe angular runs (JOBS = 16): g1 and g2 about
+190 single-thread hours each, bounded by the longest search (HNSW, k = 100, ef = 500, about 9.5 h),
+so about 12 h plus 2–3 h of preparation; g3 about 72 h, longest search about 7 h, so about 10 h
+with preparation; g4 about 15 h of searches per dataset (10,000 probes) plus two preparations of
+GloVe1.2M as Y, so about 8–10 h.
 
 ### Updating a server that already has results
 
