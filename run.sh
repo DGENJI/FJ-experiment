@@ -12,10 +12,14 @@
 #   ./run.sh 10     # YFCC X ⋈ Y, filter |a(y) - a(x)| < c, c = 0.3 and 0.5
 #   ./run.sh 11     # Text-to-Image X ⋈ Y (two 1,000,000 x 200 slices, inner product), C = 5, 10, 20
 #   ./run.sh 12a    # GloVe1.2M ANGULAR with VecBench's labels, part 1: VBASE + SimJoin (12b: the rest; 12: both)
+#   ./run.sh 13     # GloVe 10k probes ⋈ GloVe1.2M (raw, L2), VecBench labels: the exploration study's subset
+#   ./run.sh 14     # the same on GloVe angular
 #   ./run.sh e1     # extra: FJoin with top-result seeds, k = 100, on 7 and 1
 #   ./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
 #   ./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2, NSG) on 3 (GloVe, VecBench labels) (scripts/extra.sh)
 #   ./run.sh a2     # extra: the same ablation on 12 (GloVe angular, VecBench labels)
+#   ./run.sh g1     # extra: ablation 2 x 2 x {HNSW, NSG} on 7 C = 10, and datasets 13 + 14 (scripts/extra.sh)
+#   ./run.sh g2     # extra: the same ablation on 7 C = 20, and the NSG ablation on 12 again (all-ancestor seeds)
 # Steps: build -> fetch + verify vectors -> ground truth, HNSW + phi-MST, NSG,
 # phi-AMST, Kruskal tree, ACORN-1 index -> the searches (eq; k x method x ef).
 # DEEP is a two-set join (probes X, data Y; trees over X, search graphs over Y). It runs
@@ -28,25 +32,28 @@
 # Output: results/<dataset>/ (CSV + logs; DEEP, 7, 8: results/<dataset>/C<c>/). Intermediate data: work/<dataset>/.
 # Env: JOBS (4 concurrent search processes; e.g. JOBS=16 ./run.sh 2),
 #      THREADS (nproc, for preparation; split between DEEP's label sets),
-#      DATA_SRC (dir or user@host:/dir that already holds the vectors).
+#      DATA_SRC (dir or user@host:/dir that already holds the vectors),
+#      ONLY (run one label set only, e.g. ONLY=C10), RES_TAG (results go to results/<dataset>_<tag>/).
 set -euo pipefail
 cd "$(dirname "$0")"
-case "${1:-}" in e1|e2|a1|a2) exec scripts/extra.sh "$1" ;; esac
-[ $# -eq 1 ] || { sed -n '2,18p' "$0"; exit 2; }
+case "${1:-}" in e1|e2|a1|a2|g1|g2) exec scripts/extra.sh "$1" ;; esac
+[ $# -eq 1 ] || { sed -n '2,24p' "$0"; exit 2; }
 source scripts/datasets.sh
 ds_select "$1"
+[ -n "${ONLY:-}" ] && DS_ONLY=$ONLY                 # one label set only (extra runs)
 export FILTERS=${FILTERS:-$DS_FILTER}            # eq; YFCC: lt (5) or gt (6)
 [ -n "$DS_SIMC" ] && export SIM_C=${SIM_C:-$DS_SIMC}
 [ -n "$DS_METHODS" ] && export METHODS=${METHODS:-$DS_METHODS}   # 12a / 12b: its half of the methods
 [ -n "$DS_VBK100" ] && export VBASE_K100=${VBASE_K100:-$DS_VBK100}   # 7, 8: VBASE at k = 100 over all five ef
-RES=results/$DS; W=work/$DS
+[ -n "$DS_EFS100" ] && export EFS_K100=${EFS_K100:-$DS_EFS100}        # 13, 14: one more ef at k = 100
+RES=results/$DS${RES_TAG:+_$RES_TAG}; W=work/$DS
 mkdir -p "$RES/logs" "$W"
 exec 9> "$W/.lock"
 flock -n 9 || { echo "a run of $DS is already active in this folder; stop it first (see README: Running)"; exit 1; }
 # searches of an earlier start (or of an older version, which had no lock) would write the same files
 if pgrep -f "build/sj_[a-z]* .*$W[ /]" > /dev/null; then echo "processes of an earlier $DS run are still active; stop them first (see README: Running)"; exit 1; fi
 exec > >(tee -a "$RES/logs/run.log") 2>&1
-echo "==== $(date '+%F %T') dataset $1 = $DS ($DS_N x $DS_D${DS_YFILE:+, joined with Y $DS_N x $DS_D}), filter $FILTERS${SIM_C:+, c = $SIM_C}, JOBS=${JOBS:-4}"
+echo "==== $(date '+%F %T') dataset $1 = $DS ($DS_N x $DS_D${DS_YFILE:+, joined with Y ${DS_NY:-$DS_N} x $DS_D}), filter $FILTERS${SIM_C:+, c = $SIM_C}, JOBS=${JOBS:-4}"
 [ -f "$RES/env.txt" ] && echo >> "$RES/env.txt"          # one block per start; earlier blocks are kept
 { echo "dataset=$DS n=$DS_N d=$DS_D"; echo "started=$(date '+%F %T')"; echo "commit=$(git rev-parse --short HEAD 2>/dev/null || echo none)";
   echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"; echo "nproc=$(nproc --all)";

@@ -45,15 +45,18 @@
  *   d(x_i, y0) for EVERY i, rooted at y0 = the navigating node of the search NSG.
  *   Labels are not used. A child of y0 runs an independent query.
  *     -> trees/kruskal_nsg.tree
- *   Self-join only, for the HNSW ablation cells: SimJoin's original tree, Kruskal over the
- *   level-0 edges of X's HNSW plus an edge (i, y0) for every i, y0 = the HNSW entry point.
+ *   For the HNSW ablation cells: SimJoin's original tree, Kruskal over the level-0 edges of
+ *   X's own HNSW plus an edge (i, y0) for every i, y0 = the search HNSW's entry point
+ *   (self-join: X's HNSW is the search index; two-set join: index/hnsw_x_*.bin from stage
+ *   hnsw, skipped when that file is missing, i.e. prepared by an older version).
  *     -> trees/kruskal_hnsw.tree
  *
  * Two-set join (YBASE YATTR given; X = BASE are the probes, Y = YBASE the data).
  * The trees are over X, the search graphs over Y, y0 is a Y point:
  *   hnsw     HNSW over Y (hnswlib, single thread, row order) is the search index;
- *            a second HNSW pass over X only yields X's phi-MST (that graph is
- *            not kept). y0 = the Y index's entry point; its "results" (y0win)
+ *            a second HNSW pass over X yields X's phi-MST; that graph (X's own
+ *            HNSW) is kept as index/hnsw_x_M<M>_efc<efC>.bin for SimJoin's HNSW tree.
+ *            y0 = the Y index's entry point; its "results" (y0win)
  *            = its ANNS on the Y index (descent + beam Y0_EF).
  *   nsg      phi-AMST on X's exact 100-NN graph (WORK/gtx); y0 = the navigating
  *            node of the NSG over Y; y0win = its GitHub NSG search on Y (L = Y0_EF).
@@ -366,6 +369,7 @@ int main(int argc, char** argv) {
     hnswlib::L2Space sp(d);
     auto fn = sp.get_dist_func(); void* prm = sp.get_dist_func_param();
     char hpath[512]; snprintf(hpath, sizeof(hpath), "%s/index/hnsw_M%zu_efc%zu.bin", work.c_str(), M, EFC);
+    char hxpath[512]; snprintf(hxpath, sizeof(hxpath), "%s/index/hnsw_x_M%zu_efc%zu.bin", work.c_str(), M, EFC);   // two-set: X's own HNSW
     // two-set join: y0's exact Y0_K nearest X points (by distance, then id)
     auto nearest_x = [&](const float* q) {
         std::vector<std::pair<float, uint32_t>> v(n);
@@ -417,9 +421,9 @@ int main(int argc, char** argv) {
         auto h = build_phimst(cs, PHIMST_SEARCH, &parents, &st);
         for (size_t i = 0; i < n; i++)
             if (h->index.getExternalLabel((tableint)i) != i) { fprintf(stderr, "internal id != row\n"); return 1; }
-        if (self) h->index.saveIndex(hpath);
+        h->index.saveIndex(self ? hpath : hxpath);
         printf("[%.1f s] HNSW built in %.1f s (incl. phi-MST %s %.1f s)%s  maxlevel=%d ep=%u\n",
-               bench::elapsed() - t0, st[0].build_s, PHIMST_SEARCH ? "extra candidate searches" : "parent choice from the insertion candidates", st[0].mst_s, self ? (" -> " + std::string(hpath)).c_str() : " (not kept)",
+               bench::elapsed() - t0, st[0].build_s, PHIMST_SEARCH ? "extra candidate searches" : "parent choice from the insertion candidates", st[0].mst_s, (" -> " + std::string(self ? hpath : hxpath)).c_str(),
                h->index.maxlevel_, h->index.enterpoint_node_);
         auto& index = self ? h->index : hy->index;     // the search index
         for (size_t v = 0; v < NV; v++) {
@@ -502,9 +506,11 @@ int main(int argc, char** argv) {
         if (self) nsg_edges(g, E);
         else nsg_edges(sj::load_nsg(xnsg, n), E);
         printf("SimJoin MST input: %zu directed edges of X's NSG (%s)\n", E.size(), xnsg.c_str());
-        if (self) {   // SimJoin's original tree on HNSW: Kruskal over X's HNSW level-0 edges
+        const std::string hxfile = self ? hpath : hxpath;   // X's own HNSW
+        struct stat hsb;
+        if (stat(hxfile.c_str(), &hsb) == 0) {   // SimJoin's original tree on HNSW: Kruskal over X's HNSW level-0 edges
             bench::HnswIndex hx(d, n, M, EFC);
-            hx.index.loadIndex(hpath, &hx.space, n);
+            hx.index.loadIndex(hxfile, &hx.space, n);
             std::vector<sj::Edge> EH;
             for (tableint u = 0; u < (tableint)n; u++) {   // internal id == row (checked when built)
                 unsigned int* l0 = (unsigned int*)hx.index.get_linklist0(u);
@@ -513,16 +519,22 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < sz; i++)
                     if (nb[i] != u) EH.push_back({fn(X + (size_t)u * d, X + (size_t)nb[i] * d, prm), (int)u, (int)nb[i]});
             }
-            const int y0h = (int)hx.index.enterpoint_node_;
-            printf("SimJoin MST input (HNSW): %zu directed level-0 edges of X's HNSW, y0 = entry point %d\n", EH.size(), y0h);
-            const float* yh = X + (size_t)y0h * d;
+            int y0h = (int)hx.index.enterpoint_node_;   // self-join: X's HNSW is the search index
+            if (!self) {                                 // two-set join: y0 = the entry point of the HNSW over Y
+                bench::HnswIndex hyy(d, ny, M, EFC);
+                hyy.index.loadIndex(hpath, &hyy.space, ny);
+                y0h = (int)hyy.index.enterpoint_node_;
+            }
+            printf("SimJoin MST input (HNSW): %zu directed level-0 edges of X's HNSW (%s), y0 = entry point %d of the search HNSW\n",
+                   EH.size(), hxfile.c_str(), y0h);
+            const float* yh = Y + (size_t)y0h * d;
             for (size_t i = 0; i < n; i++) EH.push_back({fn(X + i * d, yh, prm), (int)i, (int)n});
             sj::KruskalStats ksh;
             sj::Tree th = sj::kruskal_tree(EH, n, y0h, {}, &ksh);
             th.save(work + "/trees/kruskal_hnsw.tree");
             print_tree("kruskal_hnsw", "any", th, ksh, describe(th, same_of(0), X, d, fn, prm));
         } else {
-            printf("two-set join: X's HNSW is not kept, so no kruskal_hnsw tree (only the HNSW ablation cells use it)\n");
+            printf("no %s (prepared by an older version), so no kruskal_hnsw tree (only the HNSW ablation cells use it)\n", hxfile.c_str());
         }
         const float* yv = Y + (size_t)y0 * d;
         for (size_t i = 0; i < n; i++) E.push_back({fn(X + i * d, yv, prm), (int)i, (int)n});

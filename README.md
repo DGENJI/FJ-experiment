@@ -22,13 +22,17 @@ the k nearest y in Y with label(y) = label(x).
 ./run.sh 10     # YFCC       X ⋈ Y, filter |a(y) − a(x)| < c, c = 0.3 and 0.5
 ./run.sh 11     # T2I        X ⋈ Y, 1,000,000 x 200 each (rows 0–1M and 1M–2M of Text-to-Image-10M), inner product, C = 5, 10, 20
 ./run.sh 12a    # GloVe1.2M  ANGULAR with VecBench's labels, self-join, part 1 (VBASE + SimJoin); 12b: the rest
+./run.sh 13     # GloVe      10,000 probes ⋈ GloVe1.2M (raw, L2), VecBench labels (the exploration study's subset)
+./run.sh 14     # GloVe      the same 10,000 probes ⋈ GloVe1.2M angular
 ./run.sh e1     # extra: FJoin with top-result seeds, k = 100, on 7 and 1
 ./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
 ./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2, NSG) on 3 (GloVe, VecBench labels)
 ./run.sh a2     # extra: the same ablation on 12 (GloVe angular, VecBench labels)
+./run.sh g1     # extra: ablation 2 x 2 on HNSW and NSG, all-ancestor seeds: 7 C = 10; and 13, 14
+./run.sh g2     # extra: the same on 7 C = 20; and the NSG ablation on 12 again (all-ancestor seeds)
 ```
 
-The three extra runs are described in *Extra runs* below.
+The extra runs are described in *Extra runs* below (g1, g2: *Ablation with all-ancestor seeds*).
 
 Datasets 5 and 6 (YFCC) join two different sets with a **numeric** attribute instead of a label;
 see *YFCC: numeric attribute* below.
@@ -74,6 +78,7 @@ checks their md5 against the exact files these experiments were designed on:
 | 7 | GloVe angular | dataset 3's file with every vector scaled to unit length (`scripts/normalize_fvecs.py`, pure Python, deterministic; reuses `data/vectors/glove1.2m_base.fvecs` when dataset 3 ran on that server) | `10965b0404f91c005d1129a7303c0602` |
 | 8 | SIFT uniform | dataset 1's file (shared) | `469e2c5345fa5c655db16305970e0b42` |
 | 12 (12a, 12b) | GloVe angular, VecBench labels | dataset 7's file (shared) | `10965b0404f91c005d1129a7303c0602` |
+| 13, 14 | GloVe 10k probes | Y = dataset 3's (13) or 7's (14) file; X = its 10,000 rows listed in `data/attr/glove_sub_rows.ivecs` (`scripts/take_rows.py`) | X 13 `f392a0e71a93d1897ef6f19269b67f78`, X 14 `bab9e991977bf6df2e771d83be7b5c78`; Y as 3 / 7 |
 | 11 | T2I | first 2,000,000 rows of `https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I/base.10M.fbin` (200-d, inner product; HTTP range request, 1.6 GB; md5 of that part `7e9f2bfb28b532b969ab7d04f50fe1a4`), split into X and Y like DEEP, converted by `scripts/t2i_to_fvecs.py` (see below) → two 201-d fvecs | X `6a0e62b84c87c500a83a7c1afdb22ac6`, Y `c3154559ada0f3ca16367e74d2b2c7c5` |
 | 10 | YFCC | the files of datasets 5 and 6 | as 5, 6 |
 | 5, 6 | YFCC | first 2,000,000 rows of Big-ANN `https://dl.fbaipublicfiles.com/billion-scale-ann-benchmarks/yfcc100M/base.10M.u8bin` (192-d uint8 CLIP; HTTP range request, 384 MB; md5 of that part `e2cc256c03563b769ea4d712f41864ad`), split into X and Y like DEEP → two float32 fvecs | X `88dba620d0da7926b00bb9d52c225da4`, Y `80036c5b694ebab33f43e352b97ed668` |
@@ -195,8 +200,9 @@ y0 rule described below differ.
 | 5 | `hnsw_reuse` | reuse + combo + two-hop on HNSW level 0, φ-MST order |
 | 6 | `nsg_reuse` | reuse + combo + two-hop on NSG, φ-AMST order |
 | 7 | `vbase`, `vbase_tc1` | VBASE (relaxed monotonicity) on HNSW, one method and one curve: `vbase` rows use the default term_cond = 50, `vbase_tc1` rows are the same search with term_cond = 1, its minimum latency |
-| 8 | `hnsw_reuse_top`, `nsg_reuse_top` | FJoin with top-result seeds: as 5 and 6, but each ancestor gives only its first 10 results (extra runs e1, e2) |
-| – | `nsg_kruskal_parent`, `nsg_phi_parent`, `nsg_kruskal_top` | ablation cells (extra runs a1, a2; see *Extra runs*); `hnsw_` versions exist but are not run |
+| 8 | `hnsw_reuse_top`, `nsg_reuse_top` | FJoin with top-result seeds: as 5 and 6, but each ancestor gives only its first 10 results (extra runs e1, e2; dropped: slower at equal recall) |
+| – | `<g>_kruskal_parent`, `<g>_phi_parent`, `<g>_kruskal_multi` (g = `hnsw`, `nsg`) | ablation cells with all-ancestor seeds; the fourth cell is 5 / 6 (extra runs g1, g2) |
+| – | `nsg_kruskal_top` | ablation cell with top-result seeds (extra runs a1, a2; dropped) |
 
 **Reuse + combo (5, 6).** Probes run in BFS order of the tree. There is no descent and no fresh
 init: the two-hop search starts on the bottom layer from the union of three result sets:
@@ -352,6 +358,42 @@ one pool of `JOBS` processes (default 16 here), so no preparation runs while sea
 Results go to the usual folders
 (`results/<dataset>/raw/`); the merged `selfjoin_<name>.csv` of a dataset then holds only the
 methods of the last run, so take results from `raw/`.
+
+### Ablation with all-ancestor seeds (g1, g2)
+
+Two servers, one command each:
+
+```bash
+nohup ./run.sh g1 > /dev/null 2>&1 &      # on the other server: g2
+tail -f results/extra_g1.log
+```
+
+The ablation crosses the order tree {SimJoin's Kruskal MST over the graph's own edges (+ y0
+edges), φ-tree (φ-MST on HNSW, φ-AMST on NSG)} with the seeds {the parent's results only,
+multi-ancestor: all results of the parent, the grandparent and the earlier siblings}. Every cell
+uses the same two-hop search; φ-tree + multi-ancestor is FJoin itself (`hnsw_reuse`,
+`nsg_reuse`), run again on the same machine so all four cells are timed alike. k = 10 and 100.
+
+- **g1**: dataset 7 (GloVe angular, uniform labels), C = 10 only, HNSW and NSG, 8 cells →
+  `results/glove_angular_abl/C10/`. Datasets 13 and 14 (GloVe 10,000 probes ⋈ GloVe1.2M with
+  VecBench's labels, raw L2 and angular): every method of the paper plus the other six ablation
+  cells, ef at k = 100 up to 1000 → `results/glove_sub/`, `results/glove_ang_sub/`.
+- **g2**: dataset 7, C = 20 only, 8 cells → `results/glove_angular_abl/C20/`. Dataset 12 (GloVe
+  angular, VecBench labels), NSG only, 4 cells → `results/glove_ang_vb_abl/`.
+
+Datasets 13 and 14 are the setting in which the exploration study saw the attribute-aware tree
+help: X = 10,000 rows of GloVe1.2M sampled uniformly without replacement (seed 12345), each
+keeping its own VecBench label, joined with all of GloVe1.2M; a probe's own row is in Y and counts
+in both the ground truth and the search. The trees are over X (X's own HNSW, NSG and 100-NN
+graph), the search graphs over Y; SimJoin's HNSW tree is Kruskal over the level-0 edges of X's own
+HNSW, kept as `work/<dataset>/index/hnsw_x_M32_efc200.bin`.
+
+`ONLY=C10` / `ONLY=C20` (one label set) and `RES_TAG=abl` (results into `results/<dataset>_abl/`,
+apart from earlier runs of the dataset) are set by `scripts/extra.sh`; they work for any
+`./run.sh <n>`. Estimates from the earlier GloVe angular runs: one C of the 8-cell ablation is
+about 190 single-thread hours, the four NSG cells of dataset 12 about 260 h, 13 and 14 a few
+hours each (10,000 probes); with the preparation (about 2–3 h per dataset) g1 takes about a day,
+g2 about a day and a half, each bounded below by its longest search (about 10 h).
 
 ### Updating a server that already has results
 

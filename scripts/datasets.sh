@@ -1,4 +1,4 @@
-# Dataset table, sourced by the other scripts.  ds_select 1|2|3|4|5|6|7|8|9|10|11|12|12a|12b|sift|gist|glove|deep|yfcc_lt|yfcc_gt|glove_angular|sift_uniform|deep_c20|yfcc_near|t2i|glove_ang_vb
+# Dataset table, sourced by the other scripts.  ds_select 1|2|3|4|5|6|7|8|9|10|11|12|12a|12b|13|14|sift|gist|glove|deep|yfcc_lt|yfcc_gt|glove_angular|sift_uniform|deep_c20|yfcc_near|t2i|glove_ang_vb|glove_sub|glove_ang_sub
 #   1-3: self-joins (X = Y). 4: DEEP, a two-set join X ⋈ Y of two disjoint 1M slices of
 #   DEEP10M (X = rows 0 .. 999,999, Y = rows 1,000,000 .. 1,999,999).
 #   5, 6: YFCC X ⋈ Y (rows 0 .. 999,999 and 1,000,000 .. 1,999,999 of Big-ANN YFCC-10M, 192-d)
@@ -17,9 +17,17 @@
 #   column), self-join: the baselines and FJoin (all-results seeds), split over two servers:
 #   12a = VBASE (both term_cond) + SimJoin (the longest searches), 12b = the rest; 12 = both.
 #   The ablation and FJoin with top-result seeds on these data: ./run.sh a2.
-#   DS_ONLY: restrict the label sets to one subfolder (9: C20). DS_METHODS: the dataset's methods.
+#   13: GloVe two-set join X ⋈ Y with X = 10,000 rows of GloVe1.2M (data/attr/glove_sub_rows.ivecs:
+#   sampled uniformly without replacement, seed 12345) and Y = all of GloVe1.2M, raw vectors
+#   (L2), VecBench's labels (X keeps its rows' labels). Exactly the 10k-probe subset of the
+#   earlier exploration study where the attribute-aware MST gained (X ⊂ Y: a probe's own row
+#   is in Y and counts, in the ground truth and in the search). 14: the same rows and labels
+#   on GloVe angular (dataset 7's unit-length vectors). Both run every method of the paper
+#   plus the ablation cells, with one more ef at k = 100 (1000).
+#   DS_ONLY: restrict the label sets to one subfolder (9: C20; env ONLY overrides it).
+#   DS_METHODS: the dataset's methods. DS_NY: rows of Y when it differs from X. DS_EFS100: ef at k = 100.
 ds_select() {
-  DS_YFILE=""; DS_YMD5=""; DS_FILTER=eq; DS_SIMC=""; DS_VBK100=""; DS_ONLY=""; DS_METHODS=""
+  DS_YFILE=""; DS_YMD5=""; DS_FILTER=eq; DS_SIMC=""; DS_VBK100=""; DS_ONLY=""; DS_METHODS=""; DS_NY=""; DS_EFS100=""
   case "$1" in
     1|sift)  DS=sift;  DS_FILE=sift_base.fvecs;     DS_N=1000000; DS_D=128; DS_MD5=469e2c5345fa5c655db16305970e0b42 ;;
     2|gist)  DS=gist;  DS_FILE=gist_base.fvecs;     DS_N=1000000; DS_D=960; DS_MD5=b77185fcf47fde607da6343d435165d8 ;;
@@ -45,7 +53,16 @@ ds_select() {
              DS_YFILE=yfcc_y.fvecs; DS_YMD5=80036c5b694ebab33f43e352b97ed668 ;;
     11|t2i)  DS=t2i; DS_FILE=t2i_x.fvecs; DS_N=1000000; DS_D=201; DS_MD5=6a0e62b84c87c500a83a7c1afdb22ac6
              DS_YFILE=t2i_y.fvecs; DS_YMD5=c3154559ada0f3ca16367e74d2b2c7c5 ;;
-    *) echo "unknown dataset '$1' (use 1 = SIFT, 2 = GIST, 3 = GloVe, 4 = DEEP X ⋈ Y, 5 / 6 = YFCC X ⋈ Y with a(x) < a(y) / a(x) > a(y), 7 = GloVe angular, 8 = SIFT uniform labels, 9 = DEEP C = 20 only, 10 = YFCC |a(y) - a(x)| < c, 11 = T2I X ⋈ Y, 12 = GloVe angular with VecBench labels (12a, 12b: its two halves))" >&2; return 1 ;;
+    13|glove_sub|14|glove_ang_sub)
+             case $1 in
+               13|glove_sub) DS=glove_sub; DS_MD5=f392a0e71a93d1897ef6f19269b67f78
+                             DS_YFILE=glove1.2m_base.fvecs; DS_YMD5=7cca61133aad78c43aa92d9990c16c72 ;;
+               *)            DS=glove_ang_sub; DS_MD5=bab9e991977bf6df2e771d83be7b5c78
+                             DS_YFILE=glove1.2m_angular_base.fvecs; DS_YMD5=10965b0404f91c005d1129a7303c0602 ;;
+             esac
+             DS_FILE=${DS}_x.fvecs; DS_N=10000; DS_NY=1193514; DS_D=200; DS_EFS100=100,150,200,300,500,1000
+             DS_METHODS=vbase,vbase_tc1,faiss_acorn1,hnsw_reuse,nsg_reuse,nsg_simjoin_post,nsg_post,hnsw_post,hnsw_kruskal_parent,hnsw_phi_parent,hnsw_kruskal_multi,nsg_kruskal_parent,nsg_phi_parent,nsg_kruskal_multi ;;
+    *) echo "unknown dataset '$1' (use 1 = SIFT, 2 = GIST, 3 = GloVe, 4 = DEEP X ⋈ Y, 5 / 6 = YFCC X ⋈ Y with a(x) < a(y) / a(x) > a(y), 7 = GloVe angular, 8 = SIFT uniform labels, 9 = DEEP C = 20 only, 10 = YFCC |a(y) - a(x)| < c, 11 = T2I X ⋈ Y, 12 = GloVe angular with VecBench labels (12a, 12b: its two halves), 13 / 14 = GloVe 10k probes ⋈ GloVe1.2M, raw / angular)" >&2; return 1 ;;
   esac
 }
 # The label sets of the selected dataset, one line each: NAME ATTR MD5 SUB [YATTR YMD5 [FILTER]]
@@ -53,6 +70,7 @@ ds_select() {
 #   work/<ds> ("." = none);  YATTR  label file of Y (two-set join only);  FILTER  this set's
 #   filter, when it differs per set (10: near0.3, near0.5).
 #   SIFT, GIST, GloVe, GloVe angular (12): VecBench's column (500 Zipf labels).
+#   13, 14: X = the labels of the 10,000 rows (glove_sub_x.ivecs), Y = VecBench's column.
 #   DEEP: uniform labels C = 5, 10, 20, drawn separately for X and Y (scripts/gen_labels.py);
 #   one complete experiment per C (C = 15: deep_{x,y}_C15, its earlier third set, still in data/attr).
 #   T2I: DEEP's label files (labels do not depend on the vectors).
@@ -72,6 +90,7 @@ ds_labels_all() {
     sift|gist) echo "$DS data/attr/$DS.ivecs 0f39ce834c42cb112e582a40b4df8a46 ." ;;
     glove)     echo "glove data/attr/glove.ivecs 1c2b222394124fcc560f7610999c2cf0 ." ;;
     glove_ang_vb) echo "glove_ang_vb data/attr/glove.ivecs 1c2b222394124fcc560f7610999c2cf0 ." ;;
+    glove_sub|glove_ang_sub) echo "$DS data/attr/glove_sub_x.ivecs 5283d6ded6f86c261f312ac2a532d451 . data/attr/glove.ivecs 1c2b222394124fcc560f7610999c2cf0" ;;
     deep|t2i)  echo "${DS}_C5 data/attr/deep_x_C5.ivecs 3f4ed46c34b7613c77f9f65bfab60cd8 C5 data/attr/deep_y_C5.ivecs 15ee38761e7995e9a54e30e3f2aba25f"
                echo "${DS}_C10 data/attr/deep_x_C10.ivecs 48b12b535485539c6b9d826cab39b806 C10 data/attr/deep_y_C10.ivecs 4d2b3d6339de0f2b893386dffa1c4bef"
                echo "${DS}_C20 data/attr/deep_x_C20.ivecs f51d7e050db72c8303d8bc6feb785dc2 C20 data/attr/deep_y_C20.ivecs c7844853aa59478743e735eb67a67644" ;;

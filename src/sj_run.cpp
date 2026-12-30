@@ -28,10 +28,13 @@
  *     <g>_kruskal_parent   SimJoin's tree (Kruskal over the graph's own edges: kruskal_hnsw.tree =
  *                          HNSW level 0, kruskal_nsg.tree = NSG), the parent's results only
  *     <g>_phi_parent       phi-tree (phi-MST / phi-AMST), the parent's results only
- *     <g>_kruskal_top      SimJoin's tree, multi-ancestor top-result seeds
- *     (<g>_reuse_top is the fourth cell: phi-tree + multi-ancestor top-result seeds)
+ *     <g>_kruskal_multi    SimJoin's tree, multi-ancestor seeds (all results, as hnsw_reuse / nsg_reuse)
+ *     (<g>_reuse is the fourth cell: phi-tree + multi-ancestor seeds = FJoin)
+ *     <g>_kruskal_top      SimJoin's tree, multi-ancestor top-result seeds (dropped variant;
+ *                          its fourth cell was <g>_reuse_top)
  *     <g> = hnsw (HNSW level 0, phi-MST) or nsg (NSG, phi-AMST). "Parent only": the parent's
- *     results, y0's first k when the parent is y0.
+ *     results, y0's first k when the parent is y0. kruskal_hnsw.tree is over X's own HNSW
+ *     (self-join: the search HNSW; two-set join: index/hnsw_x_*.bin, kept by sj_build hnsw).
  * (The original ACORN-1, faiss_acorn1, is a separate program: sj_acorn.cpp.)
  *
  * Numeric attributes (ATTR / YATTR ending in .f32): filters lt (a(x) < a(y)) and gt
@@ -86,7 +89,7 @@ struct Seeding { bool tree = false, nsg = false, kruskal = false, parent_only = 
 Seeding seeding_of(const std::string& b) {
     static const char* names[] = {"hnsw_reuse", "nsg_reuse", "hnsw_reuse_top", "nsg_reuse_top",
                                   "hnsw_phi_parent", "nsg_phi_parent", "hnsw_kruskal_parent", "nsg_kruskal_parent",
-                                  "hnsw_kruskal_top", "nsg_kruskal_top"};
+                                  "hnsw_kruskal_top", "nsg_kruskal_top", "hnsw_kruskal_multi", "nsg_kruskal_multi"};
     Seeding s;
     for (const char* nm : names) if (b == nm) s.tree = true;
     if (!s.tree) return s;
@@ -163,7 +166,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "missing tree kruskal_nsg\n"); return 1;
         }
         if (s.kruskal && !s.nsg && tkh.parent.empty() && !tkh.load(data + "/trees/kruskal_hnsw.tree")) {
-            fprintf(stderr, "missing tree kruskal_hnsw (self-join only)\n"); return 1;
+            fprintf(stderr, "missing tree kruskal_hnsw (two-set join: needs X's HNSW, built since the g1/g2 version)\n"); return 1;
         }
     }
     auto fn = hy.space.get_dist_func(); void* prm = hy.space.get_dist_func_param();
@@ -214,7 +217,7 @@ int main(int argc, char** argv) {
             if (!trees[tf].load(data + "/trees/" + tf + ".tree")) { fprintf(stderr, "missing tree %s\n", tf.c_str()); return 1; }
             if (trees[tf].parent.size() != n) { fprintf(stderr, "tree size != number of probes\n"); return 1; }
         }
-        if (!tk.parent.empty() && tk.parent.size() != n) { fprintf(stderr, "tree size != number of probes\n"); return 1; }
+        if ((!tk.parent.empty() && tk.parent.size() != n) || (!tkh.parent.empty() && tkh.parent.size() != n)) { fprintf(stderr, "tree size != number of probes\n"); return 1; }
         printf("[%.1f s] k=%zu filter %s: GT %zu x %zu loaded; trees:", bench::elapsed() - t0, k, filt.c_str(), gn, gk);
         for (const auto& kv : trees) printf(" %s y0=%d kids=%zu", kv.first.c_str(), kv.second.y0, kv.second.y0kids.size());
         printf("\n");
