@@ -14,6 +14,9 @@
 #   [2] NSG over Y and X's own NSG (index/nsg_x.nsg, for SimJoin's tree); [3] phi-AMST over X;
 #   [4] Kruskal tree over X's NSG; ACORN-1 index over Y
 # A stage is skipped when its outputs from an earlier, completed run exist.
+# Env YSHARE=<work dir> (two-set join): Y's NSG is hard-linked from <work dir>/index/nsg.nsg,
+#   built there over the same Y (the 1M run of the same vectors); Y's 100-NN graph is then not
+#   computed. NO_ACORN=1: no ACORN-1 index (runs without faiss_acorn1).
 #   scripts/prepare.sh NAME BASE.fvecs ATTR.ivecs WORK LOGDIR [YBASE.fvecs YATTR.ivecs]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -34,7 +37,7 @@ echo "$(ts) [$NAME] [1/4] exact ground truth + kNN graph ($GTT threads) || HNSW 
 gt_all() {      # self-join: one pass; two-set join: X -> Y, then Y's and X's own kNN graphs
   OMP_NUM_THREADS=$GTT ./build/sj_gt "$BASE" "$ATTR" "$W/gt" ${Y[@]+"${Y[@]}"} > "$LOG/prep_gt.log" 2>&1 || return 1
   if [ -n "$YBASE" ]; then
-    OMP_NUM_THREADS=$GTT ./build/sj_gt "$YBASE" "$YATTR" "$W/gty" > "$LOG/prep_gty.log" 2>&1 || return 1
+    [ -n "${YSHARE:-}" ] || OMP_NUM_THREADS=$GTT ./build/sj_gt "$YBASE" "$YATTR" "$W/gty" > "$LOG/prep_gty.log" 2>&1 || return 1
     OMP_NUM_THREADS=$GTT ./build/sj_gt "$BASE" "$ATTR" "$W/gtx" > "$LOG/prep_gtx.log" 2>&1 || return 1
   fi
 }
@@ -52,7 +55,10 @@ if [ -n "$HB" ]; then wait $HB || { echo "HNSW build FAILED, see $LOG/prep_hnsw.
   echo "$(ts)   HNSW + phi-MST done"; fi
 
 echo "$(ts) [$NAME] [2/4] GitHub NSG from the exact 100-NN graph (L=$NSG_L R=$NSG_R C=$NSG_C)"
-if [ ! -f "$W/index/.nsg_done" ]; then
+if [ ! -f "$W/index/.nsg_done" ] && [ -n "${YSHARE:-}" ]; then
+  ln -f "$YSHARE/index/nsg.nsg" "$W/index/nsg.nsg" 2>/dev/null || cp "$YSHARE/index/nsg.nsg" "$W/index/nsg.nsg"
+  touch "$W/index/.nsg_done"; echo "  NSG over Y: linked from $YSHARE/index/nsg.nsg (same Y)"
+elif [ ! -f "$W/index/.nsg_done" ]; then
   OMP_NUM_THREADS=$THREADS ./build/test_nsg_index "$DATA" "$KG" $NSG_L $NSG_R $NSG_C "$W/index/nsg.nsg" \
     > "$LOG/prep_nsg.log" 2>&1 || { echo "NSG FAILED, see $LOG/prep_nsg.log"; exit 1; }
   touch "$W/index/.nsg_done"; tail -2 "$LOG/prep_nsg.log"
@@ -79,7 +85,8 @@ if [ ! -f "$W/trees/.kruskal2_done" ]; then
     || { echo "Kruskal tree FAILED, see $LOG/prep_kruskal.log"; exit 1; }
   touch "$W/trees/.kruskal2_done"
 else echo "  Kruskal tree: done earlier"; fi
-if [ ! -f "$W/index/.acorn1_done" ]; then
+if [ -n "${NO_ACORN:-}" ]; then echo "  ACORN-1 index: not built (NO_ACORN)"
+elif [ ! -f "$W/index/.acorn1_done" ]; then
   OMP_NUM_THREADS=$THREADS ./build/sj_acorn build "$W" "$DATA" > "$LOG/prep_acorn1.log" 2>&1 \
     || { echo "ACORN-1 build FAILED, see $LOG/prep_acorn1.log"; exit 1; }
   touch "$W/index/.acorn1_done"; grep ACORN1_BUILD "$LOG/prep_acorn1.log"

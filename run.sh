@@ -14,6 +14,7 @@
 #   ./run.sh 12a    # GloVe1.2M ANGULAR with VecBench's labels, part 1: VBASE + SimJoin (12b: the rest; 12: both)
 #   ./run.sh 13     # GloVe 10k probes ⋈ GloVe1.2M (raw, L2), VecBench labels: the exploration study's subset
 #   ./run.sh 14     # the same on GloVe angular
+#   ./run.sh 8s     # <n>s: the 10k x 1M version of dataset <n> (X = 10,000 of its rows, Y = all; scripts/datasets.sh)
 #   ./run.sh e1     # extra: FJoin with top-result seeds, k = 100, on 7 and 1
 #   ./run.sh e2     # extra: the same on 8, 4, 11, 10, 5, 2
 #   ./run.sh a1     # extra: the ablation (tree x seeds, 2 x 2, NSG) on 3 (GloVe, VecBench labels) (scripts/extra.sh)
@@ -22,6 +23,8 @@
 #   ./run.sh g2     # extra: the same on 7 C = 20
 #   ./run.sh g3     # extra: the NSG ablation on 12 again (all-ancestor seeds)
 #   ./run.sh g4     # extra: datasets 13 and 14 (every method + the ablation cells)
+#   ./run.sh f1     # extra: ablation 2 x 2 x {HNSW, NSG} on 2, 4, 10, 12 (HNSW), 1 and their 10k x 1M versions
+#   ./run.sh f2     # extra: the same on 11, 8, 5, 7 (C = 5) and the 10k x 1M versions of 11, 8, 5, 7
 # Steps: build -> fetch + verify vectors -> ground truth, HNSW + phi-MST, NSG,
 # phi-AMST, Kruskal tree, ACORN-1 index -> the searches (eq; k x method x ef).
 # DEEP is a two-set join (probes X, data Y; trees over X, search graphs over Y). It runs
@@ -38,8 +41,8 @@
 #      ONLY (run one label set only, e.g. ONLY=C10), RES_TAG (results go to results/<dataset>_<tag>/).
 set -euo pipefail
 cd "$(dirname "$0")"
-case "${1:-}" in e1|e2|a1|a2|g1|g2|g3|g4) exec scripts/extra.sh "$1" ;; esac
-[ $# -eq 1 ] || { sed -n '2,26p' "$0"; exit 2; }
+case "${1:-}" in e1|e2|a1|a2|g1|g2|g3|g4|f1|f2) exec scripts/extra.sh "$1" ;; esac
+[ $# -eq 1 ] || { sed -n '2,29p' "$0"; exit 2; }
 source scripts/datasets.sh
 ds_select "$1"
 [ -n "${ONLY:-}" ] && DS_ONLY=$ONLY                 # one label set only (extra runs)
@@ -76,10 +79,17 @@ setenv() {   # FILTER of a label set -> its FILTERS (and SIM_C for near<c>) for 
   local f=$1
   if [ -z "$f" ]; then echo "FILTERS=$FILTERS"; elif [[ $f == near* ]]; then echo "FILTERS=$f SIM_C=${f#near}"; else echo "FILTERS=$f"; fi
 }
+yshare() {   # 10k x 1M: a work dir of the 1M run with Y's NSG (same vectors), if there is one
+  [ -n "$DS_SUB" ] || return 0
+  local d
+  for d in "$(sub_of "work/$DS_ORIG" "$1")" "work/$DS_ORIG" work/"$DS_ORIG"/*; do
+    [ -f "$d/index/.nsg_done" ] && [ -f "$d/index/nsg.nsg" ] && { echo "YSHARE=$d"; return 0; }
+  done; return 0
+}
 for s in "${SETS[@]}"; do
   read -r name attr _ sub yattr _ filt <<< "$s"
   mkdir -p "$(sub_of "$RES" "$sub")/logs"
-  env $(setenv "${filt:-}") THREADS=$(( TH / NS > 1 ? TH / NS : 1 )) scripts/prepare.sh "$name" "$BASE" "$attr" "$(sub_of "$W" "$sub")" "$(sub_of "$RES" "$sub")/logs" $(yargs "${yattr:-}") & pids+=($!)
+  env $(setenv "${filt:-}") $(yshare "$sub") THREADS=$(( TH / NS > 1 ? TH / NS : 1 )) scripts/prepare.sh "$name" "$BASE" "$attr" "$(sub_of "$W" "$sub")" "$(sub_of "$RES" "$sub")/logs" $(yargs "${yattr:-}") & pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 [ $fail = 0 ] || { echo "preparation FAILED (see the messages above)"; exit 1; }

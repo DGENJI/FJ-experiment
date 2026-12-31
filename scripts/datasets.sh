@@ -1,4 +1,4 @@
-# Dataset table, sourced by the other scripts.  ds_select 1|2|3|4|5|6|7|8|9|10|11|12|12a|12b|13|14|sift|gist|glove|deep|yfcc_lt|yfcc_gt|glove_angular|sift_uniform|deep_c20|yfcc_near|t2i|glove_ang_vb|glove_sub|glove_ang_sub
+# Dataset table, sourced by the other scripts.  ds_select 1|2|3|4|5|6|7|8|9|10|11|12|12a|12b|13|14|sift|gist|glove|deep|yfcc_lt|yfcc_gt|glove_angular|sift_uniform|deep_c20|yfcc_near|t2i|glove_ang_vb|glove_sub|glove_ang_sub, and <n>s (the 10k x 1M version of <n>, below)
 #   1-3: self-joins (X = Y). 4: DEEP, a two-set join X ⋈ Y of two disjoint 1M slices of
 #   DEEP10M (X = rows 0 .. 999,999, Y = rows 1,000,000 .. 1,999,999).
 #   5, 6: YFCC X ⋈ Y (rows 0 .. 999,999 and 1,000,000 .. 1,999,999 of Big-ANN YFCC-10M, 192-d)
@@ -24,9 +24,36 @@
 #   is in Y and counts, in the ground truth and in the search). 14: the same rows and labels
 #   on GloVe angular (dataset 7's unit-length vectors). Both run every method of the paper
 #   plus the ablation cells, with one more ef at k = 100 (1000).
+#   <n>s (e.g. 8s): the 10k x 1M version of dataset <n>, a two-set join X ⋈ Y with X = 10,000 rows
+#   of <n>'s X (data/attr/rows10k_1m.ivecs: sampled uniformly without replacement, seed 12345,
+#   sorted; GloVe: glove_sub_rows.ivecs, the rows of 13 / 14) and Y = <n>'s Y (self-joins: all
+#   of <n>'s vectors, so X ⊂ Y and a probe's own row counts, as in 13 / 14). X keeps its rows'
+#   labels (data/attr/sub10k/, scripts/take_labels.py; md5s in data/attr/sub10k/md5.txt).
+#   Name <n>'s dataset + "_10k" (results/sift_uniform_10k/C10, CSV name sift_C10_10k).
 #   DS_ONLY: restrict the label sets to one subfolder (9: C20; env ONLY overrides it).
 #   DS_METHODS: the dataset's methods. DS_NY: rows of Y when it differs from X. DS_EFS100: ef at k = 100.
 ds_select() {
+  if [[ $1 =~ ^[0-9]+s$ ]]; then ds_select_base "${1%s}" || return 1; ds_sub10k
+  elif [[ $1 == *_10k ]]; then ds_select_base "${1%_10k}" || return 1; ds_sub10k; else DS_SUB=""; DS_ORIG=""; DS_ROWS=""; DS_XSRC=""; ds_select_base "$1"; fi
+}
+ds_sub10k() {   # the selected dataset -> its 10k x 1M version
+  DS_SUB=1; DS_ORIG=$DS
+  [ -n "$DS_YFILE" ] || { DS_YFILE=$DS_FILE; DS_YMD5=$DS_MD5; }      # self-join: Y = all of its vectors
+  DS_NY=$DS_N
+  case $DS_N in 1193514) DS_ROWS=data/attr/glove_sub_rows.ivecs ;; *) DS_ROWS=data/attr/rows10k_1m.ivecs ;; esac
+  DS_XSRC=$DS_FILE; DS_FILE=${DS_FILE%.fvecs}_10k.fvecs; DS_N=10000
+  case $DS_XSRC in
+    sift_base.fvecs) DS_MD5=1967c86d09b3b65a4c54004439741db4 ;;
+    gist_base.fvecs) DS_MD5=61a4520917221f40df75fd9838369946 ;;
+    glove1.2m_angular_base.fvecs) DS_MD5=bab9e991977bf6df2e771d83be7b5c78 ;;
+    deep_x.fvecs) DS_MD5=7dc1765c4da1fb205d1a332eef415999 ;;
+    t2i_x.fvecs) DS_MD5=655992c6130a19f3dd5d3da93541a6c7 ;;
+    yfcc_x.fvecs) DS_MD5=aeaacd47b4dee8850a59ba99ff3a45d9 ;;
+    *) echo "dataset $DS has no 10k x 1M version" >&2; return 1 ;;
+  esac
+  DS=${DS}_10k
+}
+ds_select_base() {
   DS_YFILE=""; DS_YMD5=""; DS_FILTER=eq; DS_SIMC=""; DS_VBK100=""; DS_ONLY=""; DS_METHODS=""; DS_NY=""; DS_EFS100=""
   case "$1" in
     1|sift)  DS=sift;  DS_FILE=sift_base.fvecs;     DS_N=1000000; DS_D=128; DS_MD5=469e2c5345fa5c655db16305970e0b42 ;;
@@ -82,10 +109,16 @@ ds_select() {
 #   sets: every c runs in the same experiment (methods hnsw_reuse_c<c>, nsg_reuse_c<c>).
 ds_labels() {
   ds_labels_all | while read -r l; do
-    [ -z "$DS_ONLY" ] || [ "$(echo "$l" | cut -d' ' -f4)" = "$DS_ONLY" ] && echo "$l"
+    [ -z "$DS_ONLY" ] || [ "$(echo "$l" | cut -d' ' -f4)" = "$DS_ONLY" ] || continue
+    if [ -z "$DS_SUB" ]; then echo "$l"; continue; fi
+    read -r name attr md5 sub yattr ymd5 filt <<< "$l"       # 10k x 1M: X = the rows' labels
+    [ -n "$yattr" ] || { yattr=$attr; ymd5=$md5; }
+    sa=data/attr/sub10k/$(basename "$attr")
+    echo "${name}_10k $sa $(awk -v f="sub10k/$(basename "$attr")" '$2 == f {print $1}' data/attr/sub10k/md5.txt) $sub $yattr $ymd5${filt:+ $filt}"
   done
 }
 ds_labels_all() {
+  local DS=${DS_ORIG:-$DS}
   case $DS in
     sift|gist) echo "$DS data/attr/$DS.ivecs 0f39ce834c42cb112e582a40b4df8a46 ." ;;
     glove)     echo "glove data/attr/glove.ivecs 1c2b222394124fcc560f7610999c2cf0 ." ;;

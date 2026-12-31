@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fetch the base vectors of one dataset into data/vectors/ and verify them
 # byte-for-byte (md5) against the files the experiments were designed on.
-#   scripts/get_data.sh 1|2|3|4|5|6|7|8|9|10|11|12|13|14
+#   scripts/get_data.sh 1|2|3|4|5|6|7|8|9|10|11|12|13|14, or <n>s (10k x 1M version of <n>)
 # Sources (all verified to reproduce the exact bytes):
 #   SIFT, GIST  texmex corpus  ftp://ftp.irisa.fr/local/texmex/corpus/{sift,gist}.tar.gz
 #   GloVe       http://downloads.cs.stanford.edu/nlp/data/glove.twitter.27B.zip
@@ -12,6 +12,8 @@
 #   SIFT uniform (8)   the SIFT file above (shared with dataset 1)
 #   GloVe 10k probes (13, 14)  Y = the GloVe file of dataset 3 (13) or 7 (14); X = its rows
 #               listed in data/attr/glove_sub_rows.ivecs (scripts/take_rows.py), md5-checked
+#   <n>s        Y = dataset <n>'s file(s); X = 10,000 rows of <n>'s X (DS_ROWS, scripts/take_rows.py),
+#               md5-checked
 #   DEEP        the first 2,000,000 rows of Yandex DEEP10M (96-d, unit norm), fetched with an
 #               HTTP range request (768 MB of the 3.8 GB file), split into X = rows 0 .. 999,999
 #               and Y = rows 1,000,000 .. 1,999,999, each converted to fvecs:
@@ -44,6 +46,12 @@ if [ -f "$OUT" ] && check "$OUT" "$DS_MD5" && { [ -z "$YOUT" ] || { [ -f "$YOUT"
   echo "$OUT${YOUT:+ and $YOUT} present, md5 OK"; exit 0; fi
 
 PY=${PY:-python3}
+if [ -n "$DS_SUB" ]; then    # 10k x 1M: the full dataset, then X = 10,000 rows of its X
+  scripts/get_data.sh "$DS_ORIG"
+  $PY scripts/take_rows.py "data/vectors/$DS_XSRC" "$DS_ROWS" "$OUT"
+  check "$OUT" "$DS_MD5" || { echo "$OUT: md5 MISMATCH (expected $DS_MD5)"; exit 1; }
+  echo "$OUT: md5 OK"; exit 0
+fi
 if [ "$DS" = glove_angular ] || [ "$DS" = glove_ang_vb ]; then    # derived file: get the raw GloVe (dataset 3), then normalize it
   scripts/get_data.sh 3
   echo "normalizing data/vectors/glove1.2m_base.fvecs to unit length"

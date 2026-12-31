@@ -1,0 +1,14 @@
+85c0d4d0a6ab172d2d95d23ac585f0c3  rows10k_1m.ivecs
+12ea4df56983d4fe2f439b9ec5316628  sub10k/deep_x_C10.ivecs
+7510ec58fa7d996bb151ba42ddc4f0b9  sub10k/deep_x_C20.ivecs
+87cbce870499bae98399d89cdddbcda5  sub10k/deep_x_C5.ivecs
+c5838b930443265b29e23a230da0cd1c  sub10k/gist.ivecs
+5283d6ded6f86c261f312ac2a532d451  sub10k/glove.ivecs
+e111602db23433b29476329753a3f429  sub10k/glove_u_C10.ivecs
+954058c8f61d5d12e605e4f2359ff926  sub10k/glove_u_C20.ivecs
+59d5528846d7a3d4a3259fdbcbf7eea4  sub10k/glove_u_C5.ivecs
+c5838b930443265b29e23a230da0cd1c  sub10k/sift.ivecs
+12ea4df56983d4fe2f439b9ec5316628  sub10k/sift_u_C10.ivecs
+7510ec58fa7d996bb151ba42ddc4f0b9  sub10k/sift_u_C20.ivecs
+87cbce870499bae98399d89cdddbcda5  sub10k/sift_u_C5.ivecs
+0778eb0744baa9246c52da34718c9de8  sub10k/yfcc_x_range.f32

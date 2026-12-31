@@ -81,6 +81,7 @@ checks their md5 against the exact files these experiments were designed on:
 | 8 | SIFT uniform | dataset 1's file (shared) | `469e2c5345fa5c655db16305970e0b42` |
 | 12 (12a, 12b) | GloVe angular, VecBench labels | dataset 7's file (shared) | `10965b0404f91c005d1129a7303c0602` |
 | 13, 14 | GloVe 10k probes | Y = dataset 3's (13) or 7's (14) file; X = its 10,000 rows listed in `data/attr/glove_sub_rows.ivecs` (`scripts/take_rows.py`) | X 13 `f392a0e71a93d1897ef6f19269b67f78`, X 14 `bab9e991977bf6df2e771d83be7b5c78`; Y as 3 / 7 |
+| `<n>s` | 10k × 1M version of `<n>` | Y = `<n>`'s file(s); X = 10,000 rows of `<n>`'s X listed in `data/attr/rows10k_1m.ivecs` (GloVe: `glove_sub_rows.ivecs`), cut by `scripts/take_rows.py` | X: SIFT `1967c86d…`, GIST `61a45209…`, GloVe angular `bab9e991…`, DEEP `7dc1765c…`, T2I `655992c6…`, YFCC `aeaacd47…` (full md5s in `scripts/datasets.sh`) |
 | 11 | T2I | first 2,000,000 rows of `https://storage.yandexcloud.net/yandex-research/ann-datasets/T2I/base.10M.fbin` (200-d, inner product; HTTP range request, 1.6 GB; md5 of that part `7e9f2bfb28b532b969ab7d04f50fe1a4`), split into X and Y like DEEP, converted by `scripts/t2i_to_fvecs.py` (see below) → two 201-d fvecs | X `6a0e62b84c87c500a83a7c1afdb22ac6`, Y `c3154559ada0f3ca16367e74d2b2c7c5` |
 | 10 | YFCC | the files of datasets 5 and 6 | as 5, 6 |
 | 5, 6 | YFCC | first 2,000,000 rows of Big-ANN `https://dl.fbaipublicfiles.com/billion-scale-ann-benchmarks/yfcc100M/base.10M.u8bin` (192-d uint8 CLIP; HTTP range request, 384 MB; md5 of that part `e2cc256c03563b769ea4d712f41864ad`), split into X and Y like DEEP → two float32 fvecs | X `88dba620d0da7926b00bb9d52c225da4`, Y `80036c5b694ebab33f43e352b97ed668` |
@@ -398,6 +399,42 @@ apart from earlier runs of the dataset) are set by `scripts/extra.sh`; they work
 so about 12 h plus 2–3 h of preparation; g3 about 72 h, longest search about 7 h, so about 10 h
 with preparation; g4 about 15 h of searches per dataset (10,000 probes) plus two preparations of
 GloVe1.2M as Y, so about 8–10 h.
+
+### The full ablation: every case, 1M × 1M and 10k × 1M (f1, f2)
+
+Two servers, one command each:
+
+```bash
+nohup ./run.sh f1 > /dev/null 2>&1 &      # on the other: f2
+tail -f results/extra_f1.log
+```
+
+The same 8 cells as g1/g2 (HNSW and NSG × {SimJoin MST, φ-tree} × {parent, all ancestors}),
+k = 10 and 100, on every case that g1–g4 did not cover, each as the 1M × 1M join and as its
+10k × 1M version:
+
+- **f1**: 2 (GIST, VecBench), 4 (DEEP, C = 5, 10, 20), 10 (YFCC near, c = 0.3, 0.5),
+  12 (GloVe angular VecBench, HNSW cells only; its NSG cells are g3), 1 (SIFT, VecBench);
+  then 2s, 4s, 10s, 1s.
+- **f2**: 11 (T2I, C = 5, 10, 20), 8 (SIFT, C = 5, 10, 20), 5 (YFCC a(x) < a(y), c = 0.2),
+  7 (GloVe angular, C = 5; C = 10 and 20 are g1, g2); then 11s, 8s, 5s, 7s (C = 5, 10, 20).
+
+`./run.sh <n>s` is the 10k × 1M version of dataset `<n>`: X = 10,000 rows of `<n>`'s probes
+(`data/attr/rows10k_1m.ivecs`, sampled uniformly without replacement with seed 12345, sorted;
+GloVe: `glove_sub_rows.ivecs`, the rows of 13 and 14), each keeping its own label or attribute
+(`data/attr/sub10k/`, made by `scripts/take_labels.py`, md5s in `data/attr/sub10k/md5.txt`),
+joined with all of `<n>`'s Y. For self-join datasets Y is all of the vectors, so X ⊂ Y and a
+probe's own row counts, as in 13 and 14. 12s would be dataset 14 (done in g4). The X file is cut
+on the server (`scripts/take_rows.py`) and md5-checked.
+
+1M runs write to `results/<dataset>_abl/...`, 10k × 1M runs to `results/<dataset>_10k/...`
+(CSV names `<name>_10k`). Each dataset's 1M and 10k runs are on the same server: the 10k run
+hard-links Y's NSG from the 1M run of the same vectors (`YSHARE`, see `scripts/prepare.sh`) instead
+of recomputing Y's 100-NN graph. No ACORN-1 index is built (`NO_ACORN=1`).
+
+Estimate (JOBS = 16, from FJoin's search time in the earlier runs × 4 cells): f1 about 700 and
+f2 about 750 single-thread hours of searches, so about 45 h each, plus several hours of
+preparation (every dataset is prepared first). The 10k × 1M searches add about 1% of that.
 
 ### Updating a server that already has results
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Extra runs over several datasets, started as ./run.sh e1 | e2 | a1 | a2 | g1 | g2 | g3 | g4:
+# Extra runs over several datasets, started as ./run.sh e1 | e2 | a1 | a2 | g1 | g2 | g3 | g4 | f1 | f2:
 #   e1, e2  FJoin with top-result seeds (hnsw_reuse_top, nsg_reuse_top), k = 100 only (at
 #           k = 10 the method equals hnsw_reuse / nsg_reuse, which other servers already ran)
 #           e1: 7 (GloVe angular, C = 5, 10, 20), 1 (SIFT, VecBench labels)
@@ -25,6 +25,16 @@
 #           g3: 12 (GloVe angular, VecBench labels), NSG only (4 cells) -> results/glove_ang_vb_abl
 #           g4: 13 (GloVe 10k probes ⋈ GloVe1.2M, raw L2, VecBench labels) and 14 (the same, angular):
 #               every method of the paper + the 6 other ablation cells -> results/glove_sub, results/glove_ang_sub
+#   f1, f2  the same 8 cells (HNSW and NSG) on every remaining case, the 1M x 1M join and its
+#           10k x 1M version (<n>s: X = 10,000 rows of the probes, Y = all; scripts/datasets.sh):
+#           f1: 2 (GIST VB), 4 (DEEP C = 5, 10, 20), 10 (YFCC near, c = 0.3, 0.5), 12 (GloVe angular VB,
+#               HNSW cells only; NSG: g3), 1 (SIFT VB); then 2s, 4s, 10s, 1s
+#           f2: 11 (T2I C = 5, 10, 20), 8 (SIFT C = 5, 10, 20), 5 (YFCC a(x) < a(y), c = 0.2),
+#               7 (GloVe angular, C = 5 only; C = 10, 20: g1, g2); then 11s, 8s, 5s, 7s (C = 5, 10, 20)
+#           (12s = dataset 14, done in g4.) 1M runs -> results/<ds>_abl/..., 10k x 1M -> results/<ds>_10k/...
+#           The 10k x 1M runs link Y's NSG from the 1M run of the same vectors (prepare.sh YSHARE);
+#           no ACORN-1 index is built (NO_ACORN). ~700 / 750 single-thread hours of searches,
+#           ~45 h each with 16 jobs, plus preparation.
 # Every dataset is prepared first, one at a time with all threads (skipped where work/<ds> is
 # complete), so no preparation runs while searches are timed. e1 and e2 then time the offline
 # cost of one label set per dataset (scripts/offline.sh, nothing else running): NSG build, pure
@@ -49,12 +59,20 @@ case $ID in
   g3) export METHODS=$ABL_N KS=10,100; WAVES=("12"); OFFLINE=() ;;
   g4) export KS=10,100; WAVES=("13 14"); OFFLINE=()                     # every method + the ablation cells
       export METHODS=vbase,vbase_tc1,faiss_acorn1,hnsw_reuse,nsg_reuse,nsg_simjoin_post,nsg_post,hnsw_post,hnsw_kruskal_parent,hnsw_phi_parent,hnsw_kruskal_multi,nsg_kruskal_parent,nsg_phi_parent,nsg_kruskal_multi ;;
-  *) echo "usage: ./run.sh e1 | e2 | a1 | a2 | g1 | g2 | g3 | g4" >&2; exit 2 ;;
+  f1) export METHODS=$ABL_HN KS=10,100 NO_ACORN=1; WAVES=("2 4 10 12 1 2s 4s 10s 1s"); OFFLINE=() ;;
+  f2) export METHODS=$ABL_HN KS=10,100 NO_ACORN=1; WAVES=("11 8 5 7 11s 8s 5s 7s"); OFFLINE=() ;;
+  *) echo "usage: ./run.sh e1 | e2 | a1 | a2 | g1 | g2 | g3 | g4 | f1 | f2" >&2; exit 2 ;;
 esac
 export JOBS=${JOBS:-16}
 envof() {   # dataset -> its environment in this run
   case $ID:$1 in
-    *:5) echo "SIM_C=0.2" ;;                                  # YFCC a(x) < a(y): only FJoin's c of the paper figure
+    f1:12) echo "RES_TAG=abl METHODS=hnsw_kruskal_parent,hnsw_phi_parent,hnsw_kruskal_multi,hnsw_reuse" ;;  # NSG cells: g3
+    f2:5) echo "SIM_C=0.2 RES_TAG=abl" ;;
+    f2:7) echo "ONLY=C5 RES_TAG=abl" ;;                       # C = 10, 20: g1, g2
+    f2:5s) echo "SIM_C=0.2" ;;
+    f?:*s) ;;                                                 # 10k x 1M: results/<dataset>_10k
+    f?:*) echo "RES_TAG=abl" ;;
+    *:5|*:5s) echo "SIM_C=0.2" ;;                                  # YFCC a(x) < a(y): only FJoin's c of the paper figure
     g1:7) echo "ONLY=C10 RES_TAG=abl" ;;
     g2:7) echo "ONLY=C20 RES_TAG=abl" ;;
     g3:12) echo "RES_TAG=abl" ;;
